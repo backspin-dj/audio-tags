@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Thomas Geraghty
+
+[package]
+name = "backspin-audio-tags"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Zero-dependency, zero-allocation, no_std Rust reader for MP3, FLAC, WAV, AIFF, and MP4/M4A audio tags, duration, bitrate, and cover art."
+repository = "https://github.com/backspin-dj/audio-tags"
+readme = "README.md"
+keywords = ["audio", "metadata", "id3", "no-std", "embedded"]
+categories = ["multimedia::audio", "parser-implementations", "no-std::no-alloc", "embedded"]
+include = [
+    "Cargo.toml",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "src/**/*",
+    "examples/**/*",
+    "tests/**/*",
+]
+
+[dependencies]
+
+[lints.clippy]
+too_many_arguments = "warn"
+fn_params_excessive_bools = "warn"
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"
+wildcard_enum_match_arm = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+self_named_module_files = "warn"
+unreadable_literal = "warn"

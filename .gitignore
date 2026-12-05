@@ -1,0 +1,12 @@
+# Build directories
+/target/
+
+# Cargo lockfile (library crate)
+Cargo.lock
+
+# Editor & OS metadata
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
