@@ -37,7 +37,7 @@ Built for embedded, real-time, and desktop audio pipelines (SH-4, ARM Cortex-M, 
 - **Stream properties:** `duration_us`, `bitrate_kbps`
 - **Artwork:** `picture` (`FoundPicture { artwork: EmbeddedArtwork { offset, len, format }, front_cover }`) with magic-byte sniffing for JPEG and PNG
 
-### Explicit Non-Goals
+### Caveats
 
 - **No audio decoding** - this crate reads metadata and timing headers only; use `backspin-lossless-decoders` or `backspin-mpeg-decoders` for PCM decoding.
 - **Offset-only cover art** - embedded images are reported by `(offset, len, format)` rather than copied or decoded, keeping memory usage fixed.
