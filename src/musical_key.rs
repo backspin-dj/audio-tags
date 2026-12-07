@@ -3,10 +3,9 @@
 
 //! Musical key parsing for DJ tags: classical (`Am`, `C#m`, `Eb`, `F♯`), Camelot (`1A`..`12B`), and Open Key
 //! (`1m`..`12d`).
-#![deny(unsafe_code)]
 
 /// One of the twelve chromatic pitch classes (`C` = 0 through `B` = 11).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum PitchClass {
     /// C (0 semitones).
@@ -62,7 +61,8 @@ impl PitchClass {
 }
 
 /// Major or minor mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum MusicalMode {
     /// Major scale / Camelot `B` / Open Key `d`.
     Major,
@@ -71,7 +71,7 @@ pub enum MusicalMode {
 }
 
 /// A parsed musical key consisting of a [`PitchClass`] and [`MusicalMode`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MusicalKey {
     /// Tonic pitch class.
     pub pitch: PitchClass,
@@ -83,6 +83,62 @@ impl MusicalKey {
     /// Constructs a musical key from `pitch` and `mode`.
     pub const fn new(pitch: PitchClass, mode: MusicalMode) -> Self {
         Self { pitch, mode }
+    }
+
+    /// Returns a `0..24` circle-of-fifths wheel index (Camelot `1A` = 0, `1B` = 1, ..., `12B` = 23).
+    pub const fn harmonic_index(self) -> u8 {
+        const MAJOR_WHEEL: [u8; 12] = [7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5, 0];
+        const MINOR_WHEEL: [u8; 12] = [4, 11, 6, 1, 8, 3, 10, 5, 0, 7, 2, 9];
+        let p = self.pitch as usize;
+
+        match self.mode {
+            MusicalMode::Minor => MINOR_WHEEL[p] * 2,
+            MusicalMode::Major => MAJOR_WHEEL[p] * 2 + 1,
+        }
+    }
+
+    /// Reconstructs a [`MusicalKey`] from its `0..24` [`harmonic_index`](Self::harmonic_index).
+    pub const fn from_harmonic_index(index: u8) -> Option<Self> {
+        const MINOR_PITCHES: [PitchClass; 12] = [
+            PitchClass::GSharp,
+            PitchClass::DSharp,
+            PitchClass::ASharp,
+            PitchClass::F,
+            PitchClass::C,
+            PitchClass::G,
+            PitchClass::D,
+            PitchClass::A,
+            PitchClass::E,
+            PitchClass::B,
+            PitchClass::FSharp,
+            PitchClass::CSharp,
+        ];
+        const MAJOR_PITCHES: [PitchClass; 12] = [
+            PitchClass::B,
+            PitchClass::FSharp,
+            PitchClass::CSharp,
+            PitchClass::GSharp,
+            PitchClass::DSharp,
+            PitchClass::ASharp,
+            PitchClass::F,
+            PitchClass::C,
+            PitchClass::G,
+            PitchClass::D,
+            PitchClass::A,
+            PitchClass::E,
+        ];
+
+        if index >= 24 {
+            return None;
+        }
+
+        let wheel = (index / 2) as usize;
+
+        if index.is_multiple_of(2) {
+            Some(Self::new(MINOR_PITCHES[wheel], MusicalMode::Minor))
+        } else {
+            Some(Self::new(MAJOR_PITCHES[wheel], MusicalMode::Major))
+        }
     }
 }
 

@@ -74,7 +74,7 @@
 //! assert!(tags.title.is_empty());
 //! ```
 #![no_std]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod aiff;

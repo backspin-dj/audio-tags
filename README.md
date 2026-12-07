@@ -7,12 +7,12 @@
 
 Zero-dependency, zero-allocation, `#![no_std]` Rust reader for **MP3**, **FLAC**, **WAV**, **AIFF / AIFC**, and **MP4 / M4A** tags, duration, average bitrate, musical key, and embedded cover art.
 
-Built for embedded, real-time, and desktop audio pipelines (SH-4, ARM Cortex-M, RISC-V, x86-64, Apple Silicon, and WebAssembly) as part of the [Backspin](https://github.com/backspin-dj) project, the crate compiles cleanly with zero external dependencies and `#![deny(unsafe_code)]`.
+Built for embedded, real-time, and desktop audio pipelines (SH-4, ARM Cortex-M, RISC-V, x86-64, Apple Silicon, and WebAssembly) as part of the [Backspin](https://github.com/backspin-dj) project, the crate compiles cleanly with zero external dependencies and `#![forbid(unsafe_code)]`.
 
 ## Key Properties
 
 - **Pure `#![no_std]` with zero dependencies and zero `alloc`** - parses into a fixed-size caller-owned `ParsedTags` struct with no heap allocation and no mutable globals.
-- **Zero `unsafe` and zero floating point** - `#![deny(unsafe_code)]`, integer-only math (no soft-float helpers on no-FPU targets like SH-4A, no `u128` division).
+- **Zero `unsafe` and zero floating point** - `#![forbid(unsafe_code)]`, integer-only math (no soft-float helpers on no-FPU targets like SH-4A, no `u128` division).
 - **Windowed random access (`Window`)** - reads only headers, metadata blocks, and trailers through a caller-supplied async byte window (e.g., a DMA block cache on embedded hardware or a small stack-buffered `File` on desktop) without loading whole audio files into memory.
 - **Cooperative pacing (`Pacer`)** - yields periodically during long tag walks and MPEG frame sync scans so single-threaded embedded executors stay responsive.
 - **First-valid-offer precedence** - primary tags outrank fallbacks automatically (ID3v2 over ID3v1, WAV `LIST/INFO` before `id3 `, front cover preferred over secondary pictures).

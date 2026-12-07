@@ -135,6 +135,18 @@ fn should_parse_all_camelot_and_open_key_wheel_names() {
     }
 
     assert_eq!(parse_musical_key("1d"), parse_musical_key("8B"));
+
+    for index in 0..24_u8 {
+        let key = MusicalKey::from_harmonic_index(index).expect("valid 0..24 harmonic index");
+        assert_eq!(key.harmonic_index(), index);
+        let camelot = format!(
+            "{}{}",
+            index / 2 + 1,
+            if index % 2 == 0 { 'A' } else { 'B' }
+        );
+        assert_eq!(parse_musical_key(&camelot), Some(key), "{camelot}");
+    }
+    assert_eq!(MusicalKey::from_harmonic_index(24), None);
 }
 
 #[test]
