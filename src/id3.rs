@@ -2,7 +2,6 @@
 // Copyright 2026 Thomas Geraghty
 
 //! ID3 tags: ID3v2.2/v2.3/v2.4 at a file's front or inside a WAV/AIFF chunk, and MP3 ID3v1/1.1 trailers.
-#![deny(unsafe_code)]
 
 use crate::{
     MAX_TEXT_SOURCE_BYTES, Pacer, ParsedTags, TagField, TagText, Window, be_u32, fourcc,
@@ -10,8 +9,9 @@ use crate::{
 };
 
 const HEADER_LEN: u32 = 10;
-const V1_LEN: u32 = 128;
+pub(crate) const V1_LEN: u32 = 128;
 const MAX_PICTURE_HEADER_BYTES: u32 = 1024;
+const UNSYNC_CHUNK_BYTES: usize = 1_024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Version {
@@ -119,13 +119,13 @@ impl Tag {
     }
 }
 
-pub(crate) async fn read_v2<W: Window>(
-    window: &mut W,
+pub(crate) async fn read_v2<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     start: u32,
     bound_end: u32,
     tags: &mut ParsedTags,
-) -> Result<Option<u32>, W::Error> {
+) -> Result<Option<u32>, Source::Error> {
     debug_assert!(start <= bound_end && bound_end <= window.file_len());
 
     if bound_end - start < HEADER_LEN {
@@ -140,11 +140,14 @@ pub(crate) async fn read_v2<W: Window>(
         return Ok(None);
     };
 
-    if revision == 0xff || [s0, s1, s2, s3].iter().any(|byte| byte & 0x80 != 0) {
+    if revision == 0xff {
         return Ok(None);
     }
 
-    let size = syncsafe([s0, s1, s2, s3]);
+    let Some(size) = parse_syncsafe([s0, s1, s2, s3]) else {
+        return Ok(None);
+    };
+
     let footer = if version == Version::V24 && flags & 0x10 != 0 {
         HEADER_LEN
     } else {
@@ -171,16 +174,24 @@ pub(crate) async fn read_v2<W: Window>(
         else {
             return Ok(Some(data_end));
         };
-        // v2.3 extended header size excludes its 4 size bytes; v2.4 includes them.
+
+        // v2.3 extended header size excludes its 4 size bytes (min 6); v2.4 includes them (min 6).
         let skipped = match version {
             Version::V23 => {
-                skip_structure(window, pace, tag, size_end, u32::from_be_bytes(size_bytes)).await?
+                let ext_size = u32::from_be_bytes(size_bytes);
+
+                if ext_size < 6 {
+                    None
+                } else {
+                    skip_structure(window, pace, tag, size_end, ext_size).await?
+                }
             }
-            Version::V22 | Version::V24 => {
-                let ext_size = syncsafe(size_bytes);
-                (ext_size <= tag.frames_end - position).then(|| position + ext_size)
-            }
+            Version::V24 => parse_syncsafe(size_bytes)
+                .filter(|&ext_size| ext_size >= 6 && ext_size <= tag.frames_end - position)
+                .map(|ext_size| position + ext_size),
+            Version::V22 => unreachable!("V22 excluded above"),
         };
+
         let Some(skipped) = skipped else {
             return Ok(Some(data_end));
         };
@@ -193,13 +204,15 @@ pub(crate) async fn read_v2<W: Window>(
     Ok(Some(data_end))
 }
 
-pub(crate) async fn read_v1<W: Window>(
-    window: &mut W,
+pub(crate) async fn read_v1<Source: Window>(
+    window: &mut Source,
+    min_start: u32,
     tags: &mut ParsedTags,
-) -> Result<bool, W::Error> {
+) -> Result<bool, Source::Error> {
     let file_len = window.file_len();
+    debug_assert!(min_start <= file_len);
 
-    if file_len < V1_LEN {
+    if file_len - min_start < V1_LEN {
         return Ok(false);
     }
 
@@ -242,13 +255,13 @@ pub(crate) async fn read_v1<W: Window>(
     Ok(true)
 }
 
-async fn read_frames<W: Window>(
-    window: &mut W,
+async fn read_frames<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     tag: Tag,
     mut position: u32,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     let header_len = tag.version.frame_header_len();
     let id_len = tag.version.id_len();
 
@@ -260,19 +273,12 @@ async fn read_frames<W: Window>(
         let Some(header_end) = read_structure(window, pace, tag, position, header).await? else {
             return Ok(());
         };
+
         let header = &*header;
         let id = &header[..id_len];
 
-        if id.iter().all(|byte| *byte == 0) {
+        if !is_frame_id(id) {
             return Ok(());
-        }
-
-        if !id
-            .iter()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-        {
-            position += 1;
-            continue;
         }
 
         let (size, flags) = match tag.version {
@@ -283,6 +289,7 @@ async fn read_frames<W: Window>(
                 header[9],
             ),
         };
+
         let Some(body_end) = skip_structure(window, pace, tag, header_end, size).await? else {
             return Ok(());
         };
@@ -319,13 +326,13 @@ async fn read_frames<W: Window>(
     }
 }
 
-async fn read_structure<W: Window>(
-    window: &mut W,
+async fn read_structure<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     tag: Tag,
     position: u32,
     out: &mut [u8],
-) -> Result<Option<u32>, W::Error> {
+) -> Result<Option<u32>, Source::Error> {
     debug_assert!(position <= tag.frames_end);
 
     if tag.structure_unsynchronised() {
@@ -343,13 +350,13 @@ async fn read_structure<W: Window>(
     Ok(Some(position + len))
 }
 
-async fn skip_structure<W: Window>(
-    window: &mut W,
+async fn skip_structure<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     tag: Tag,
     position: u32,
     count: u32,
-) -> Result<Option<u32>, W::Error> {
+) -> Result<Option<u32>, Source::Error> {
     debug_assert!(position <= tag.frames_end);
 
     if tag.structure_unsynchronised() {
@@ -359,14 +366,14 @@ async fn skip_structure<W: Window>(
     Ok((count <= tag.frames_end - position).then(|| position + count))
 }
 
-async fn read_unsynchronised<W: Window>(
-    window: &mut W,
+async fn read_unsynchronised<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     mut position: u32,
     end: u32,
     mut out: Option<&mut [u8]>,
     skip: u32,
-) -> Result<Option<u32>, W::Error> {
+) -> Result<Option<u32>, Source::Error> {
     debug_assert!(position <= end);
 
     let wanted = out.as_ref().map_or(skip as usize, |out| out.len());
@@ -380,9 +387,8 @@ async fn read_unsynchronised<W: Window>(
 
         pace.step().await;
 
-        let held = window
-            .bytes_from(position, 1, (end - position) as usize)
-            .await?;
+        let max = ((end - position) as usize).min(UNSYNC_CHUNK_BYTES);
+        let held = window.bytes_from(position, 1, max).await?;
 
         for &byte in held {
             if decoded == wanted {
@@ -413,19 +419,16 @@ async fn read_unsynchronised<W: Window>(
 }
 
 /// v2.4 frame size: syncsafe unless only plain big-endian lands on a frame/padding/end (iTunes quirk).
-async fn v24_frame_size<W: Window>(
-    window: &mut W,
+async fn v24_frame_size<Source: Window>(
+    window: &mut Source,
     body_start: u32,
     frames_end: u32,
     bytes: [u8; 4],
-) -> Result<u32, W::Error> {
+) -> Result<u32, Source::Error> {
     let plain = u32::from_be_bytes(bytes);
-
-    if bytes.iter().any(|byte| byte & 0x80 != 0) {
+    let Some(synced) = parse_syncsafe(bytes) else {
         return Ok(plain);
-    }
-
-    let synced = syncsafe(bytes);
+    };
 
     if synced == plain {
         return Ok(synced);
@@ -440,12 +443,12 @@ async fn v24_frame_size<W: Window>(
     Ok(synced)
 }
 
-async fn frame_lands<W: Window>(
-    window: &mut W,
+async fn frame_lands<Source: Window>(
+    window: &mut Source,
     body_start: u32,
     size: u32,
     frames_end: u32,
-) -> Result<bool, W::Error> {
+) -> Result<bool, Source::Error> {
     debug_assert!(body_start <= frames_end);
 
     let remaining = frames_end - body_start;
@@ -454,16 +457,33 @@ async fn frame_lands<W: Window>(
         return Ok(true);
     }
 
-    if size > remaining || remaining - size < 4 {
+    if size > remaining {
         return Ok(false);
     }
 
-    let id = window.bytes(body_start + size, 4).await?;
+    let tail = remaining - size;
 
-    Ok(id.iter().all(|byte| *byte == 0)
-        || id
-            .iter()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+    if tail < 10 {
+        let pad = window.bytes(body_start + size, tail as usize).await?;
+
+        return Ok(pad.iter().all(|byte| *byte == 0));
+    }
+
+    let header = window.bytes(body_start + size, 10).await?;
+    let id = &header[..4];
+
+    if id == [0, 0, 0, 0] {
+        return Ok(true);
+    }
+
+    if !is_frame_id(id) || header[8] & 0x8f != 0 || header[9] & 0xb0 != 0 {
+        return Ok(false);
+    }
+
+    let size_bytes = fourcc(&header[4..8]);
+    let next_size = parse_syncsafe(size_bytes).unwrap_or_else(|| u32::from_be_bytes(size_bytes));
+
+    Ok((1..=tail - 10).contains(&next_size))
 }
 
 fn decode_text_frame(
@@ -480,6 +500,7 @@ fn decode_text_frame(
     } else {
         stored
     };
+
     let Some((&encoding, rest)) = body.split_first() else {
         return;
     };
@@ -502,6 +523,7 @@ fn decode_text_frame(
             let Some(value_start) = terminator_end(encoding, described) else {
                 return;
             };
+
             // An empty UTF-16 description is often just its BOM.
             let description = &described[..value_start - terminator_width(encoding)];
 
@@ -522,6 +544,7 @@ fn offer_genre(text: &TagText, tags: &mut ParsedTags) {
         },
         None => (value, ""),
     };
+
     let named = (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| number.parse::<u8>().ok().and_then(id3v1_genre))
         .flatten();
@@ -536,18 +559,19 @@ fn offer_genre(text: &TagText, tags: &mut ParsedTags) {
     tags.offer(TagField::Genre, &resolved);
 }
 
-async fn read_picture<W: Window>(
-    window: &mut W,
+async fn read_picture<Source: Window>(
+    window: &mut Source,
     version: Version,
     start: u32,
     end: u32,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     let header_len = (end - start).min(MAX_PICTURE_HEADER_BYTES) as usize;
     let header = window.bytes(start, header_len).await?;
     let Some((picture_type, image_offset)) = picture_fields(header, version) else {
         return Ok(());
     };
+
     let image_start = start + image_offset;
     let image_len = end - image_start;
 
@@ -572,6 +596,7 @@ fn picture_fields(header: &[u8], version: Version) -> Option<(u8, u32)> {
             1 + mime_len + 1
         }
     };
+
     let picture_type = *header.get(after_format)?;
     let description = header.get(after_format + 1..)?;
     let image_offset = after_format + 1 + terminator_end(encoding, description)?;
@@ -601,10 +626,9 @@ fn terminator_end(encoding: u8, bytes: &[u8]) -> Option<usize> {
 fn decode(encoding: u8, bytes: &[u8], text: &mut TagText) {
     match encoding {
         0 => text.set_latin1(bytes),
-        // Mend a UTF-16 BOM split by unsynchronisation (`FF 00 FE` / `FE 00 FF`).
         1 => match bytes {
-            [0xff, 0xfe, rest @ ..] | [0xff, 0x00, 0xfe, rest @ ..] => text.set_utf16(rest, false),
-            [0xfe, 0xff, rest @ ..] | [0xfe, 0x00, 0xff, rest @ ..] => text.set_utf16(rest, true),
+            [0xff, 0xfe, rest @ ..] => text.set_utf16(rest, false),
+            [0xfe, 0xff, rest @ ..] => text.set_utf16(rest, true),
             rest => text.set_utf16(rest, false),
         },
         2 => text.set_utf16(bytes, true),
@@ -633,8 +657,19 @@ fn resynchronise(stored: &[u8], synced: &mut [u8]) -> usize {
     len
 }
 
-fn syncsafe(bytes: [u8; 4]) -> u32 {
-    bytes
-        .iter()
-        .fold(0, |value, byte| value << 7 | u32::from(byte & 0x7f))
+fn is_frame_id(id: &[u8]) -> bool {
+    id.iter()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+}
+
+fn parse_syncsafe(bytes: [u8; 4]) -> Option<u32> {
+    if bytes.iter().any(|byte| byte & 0x80 != 0) {
+        return None;
+    }
+
+    Some(
+        bytes
+            .iter()
+            .fold(0, |value, byte| (value << 7) | u32::from(*byte)),
+    )
 }

@@ -9,20 +9,21 @@
 //! `u128`).
 //!
 //! Every reader fills a [`ParsedTags`]: each value found is offered in order and the first valid
-//! offer for a field wins, so primary tags outrank fallbacks (e.g. ID3v2 over ID3v1, WAV
-//! `LIST/INFO` before `id3 `).
+//! offer for a field wins (MP3 ID3v2 before ID3v1; FLAC optional leading ID3v2 before
+//! `VORBIS_COMMENT`; WAV `LIST/INFO` and `id3 ` as well as AIFF text and `ID3 ` in physical chunk
+//! order; front cover preferred over secondary pictures).
 //!
 //! # Supported formats
 //!
 //! - **MP3:** ID3v2.2 / v2.3 / v2.4 (including tag-wide and frame-level unsynchronisation,
 //!   extended headers, footers, and iTunes plain v2.4 sizes), ID3v1 / 1.1 fallback, and MPEG frame
 //!   sync with Xing / Info / VBRI or CBR timing.
-//! - **FLAC:** optional leading ID3v2 tag, `STREAMINFO` duration and bitrate, `VORBIS_COMMENT`,
-//!   and `PICTURE`.
-//! - **WAV:** RIFF `WAVE` `fmt ` (PCM / IEEE float / extensible), `data`, `LIST/INFO`, and
-//!   `id3 ` / `ID3 `.
-//! - **AIFF / AIFC:** `FORM` `COMM` (80-bit IEEE extended sample rate), `SSND`, `NAME` / `AUTH` /
-//!   `ANNO` (Mac OS Roman), and `ID3 ` / `id3 `.
+//! - **FLAC:** optional leading ID3v2 tag (takes precedence where present), `STREAMINFO` duration
+//!   and bitrate, `VORBIS_COMMENT`, and `PICTURE`.
+//! - **WAV:** RIFF `WAVE` `fmt ` (PCM / IEEE float / extensible), `data`, and `LIST/INFO` /
+//!   `id3 ` / `ID3 ` chunks (in chunk order).
+//! - **AIFF / AIFC:** `FORM` `COMM` (80-bit IEEE extended sample rate), `SSND`, and `NAME` /
+//!   `AUTH` / `ANNO` (Mac OS Roman) / `ID3 ` / `id3 ` chunks (in chunk order).
 //! - **MP4 / M4A:** 32- and 64-bit atom walk for `mvhd` / `mdhd` duration, `ilst` metadata,
 //!   QuickTime `meta`, freeform `----` (`initialkey` / `KEY` / `BPM`), and `covr`.
 //!
@@ -88,6 +89,7 @@ mod wav;
 use core::error::Error;
 use core::fmt;
 use core::future::Future;
+use core::hash::{Hash, Hasher};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
@@ -170,6 +172,11 @@ pub struct FoundPicture {
 ///
 /// Implementations enforce bounds against [`file_len`](Self::file_len) and may enforce an I/O fill
 /// budget so corrupt or adversarial files cannot cause unbounded disk reads.
+///
+/// Every reader in this crate keeps single [`bytes`](Self::bytes) calls at or below 1,024 bytes, so
+/// implementations backed by a fixed buffer of at least 1,024 bytes can serve every request without
+/// heap allocation. [`bytes_from`](Self::bytes_from) is independent of that limit and may return
+/// any slice of `min..=max` bytes (fewer only at EOF).
 pub trait Window {
     /// Error returned when an I/O read fails, goes out of bounds, or exhausts an I/O budget.
     type Error;
@@ -178,6 +185,8 @@ pub trait Window {
     fn file_len(&self) -> u32;
 
     /// Returns exactly `len` bytes starting at `offset`.
+    ///
+    /// Readers in this crate request at most 1,024 bytes per call.
     fn bytes(
         &mut self,
         offset: u32,
@@ -186,6 +195,9 @@ pub trait Window {
 
     /// Returns a slice starting at `offset` of at least `min` and at most `max` bytes (fewer only
     /// at EOF).
+    ///
+    /// Implementations may clamp the returned length to their internal buffer size as long as at
+    /// least `min` bytes are returned before EOF.
     fn bytes_from(
         &mut self,
         offset: u32,
@@ -221,13 +233,14 @@ impl fmt::Display for SliceOutOfBounds {
 impl Error for SliceOutOfBounds {}
 
 /// A zero-copy [`Window`] backed by an in-memory byte slice.
-pub struct SliceWindow<'a> {
-    bytes: &'a [u8],
+#[derive(Clone, Copy, Debug)]
+pub struct SliceWindow<'bytes> {
+    bytes: &'bytes [u8],
 }
 
-impl<'a> SliceWindow<'a> {
+impl<'bytes> SliceWindow<'bytes> {
     /// Creates a window over `bytes`.
-    pub const fn new(bytes: &'a [u8]) -> Self {
+    pub const fn new(bytes: &'bytes [u8]) -> Self {
         Self { bytes }
     }
 }
@@ -260,14 +273,15 @@ impl Window for SliceWindow<'_> {
 
 /// Reads `container`'s tags and stream properties from `window` into `tags`.
 ///
-/// Any fields already populated in `tags` are preserved; call [`ParsedTags::clear`] before reusing
-/// a buffer across files.
-pub async fn read_tags<W: Window>(
-    window: &mut W,
+/// Any fields already populated in `tags` are preserved (with a front-cover picture still
+/// preferred over a non-front picture); call [`ParsedTags::clear`] before reusing a buffer across
+/// files.
+pub async fn read_tags<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     container: Container,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     match container {
         Container::Mp3 => mp3::read(window, pace, tags).await,
         Container::Flac => flac::read(window, pace, tags).await,
@@ -381,6 +395,11 @@ impl ParsedTags {
             self.picture = Some(picture);
         }
     }
+
+    pub(crate) fn offer_stream(&mut self, duration_us: Option<u64>, bitrate_kbps: Option<u16>) {
+        self.duration_us = self.duration_us.or(duration_us);
+        self.bitrate_kbps = self.bitrate_kbps.or(bitrate_kbps);
+    }
 }
 
 impl Default for ParsedTags {
@@ -403,10 +422,10 @@ pub(crate) enum TagField {
 }
 
 /// Fixed-capacity UTF-8 text field holding up to [`MAX_TAG_TEXT_BYTES`] bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct TagText {
     bytes: [u8; MAX_TAG_TEXT_BYTES],
-    len: usize,
+    len: u16,
 }
 
 impl TagText {
@@ -420,7 +439,7 @@ impl TagText {
 
     /// Returns the stored UTF-8 text with leading and trailing whitespace trimmed.
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len])
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)])
             .expect("TagText holds valid UTF-8")
             .trim()
     }
@@ -446,14 +465,15 @@ impl TagText {
             return true;
         }
 
+        let current = usize::from(self.len);
         let len = character.len_utf8();
 
-        if self.len + len > MAX_TAG_TEXT_BYTES {
+        if current + len > MAX_TAG_TEXT_BYTES {
             return false;
         }
 
-        character.encode_utf8(&mut self.bytes[self.len..self.len + len]);
-        self.len += len;
+        character.encode_utf8(&mut self.bytes[current..current + len]);
+        self.len = (current + len) as u16;
 
         true
     }
@@ -481,13 +501,16 @@ impl TagText {
         }
     }
 
-    pub(crate) fn set_utf8_or_latin1(&mut self, bytes: &[u8]) {
-        let bytes = until_nul(bytes);
+    pub(crate) fn set_utf8_or_latin1(&mut self, bytes: &[u8], truncated: bool) {
+        let trimmed = until_nul(bytes);
+        let cut = truncated && trimmed.len() == bytes.len();
 
-        if core::str::from_utf8(bytes).is_ok() {
-            self.set_utf8(bytes);
-        } else {
-            self.set_latin1(bytes);
+        match core::str::from_utf8(trimmed) {
+            Ok(_) => self.set_utf8(trimmed),
+            Err(err) if cut && err.error_len().is_none() => {
+                self.set_utf8(&trimmed[..err.valid_up_to()]);
+            }
+            Err(_) => self.set_latin1(trimmed),
         }
     }
 
@@ -534,6 +557,26 @@ impl TagText {
 impl Default for TagText {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl PartialEq for TagText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for TagText {}
+
+impl Hash for TagText {
+    fn hash<State: Hasher>(&self, state: &mut State) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Debug for TagText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
@@ -636,12 +679,12 @@ pub fn image_format(head: &[u8]) -> Option<ImageFormat> {
     }
 }
 
-pub(crate) async fn sniff_picture<W: Window>(
-    window: &mut W,
+pub(crate) async fn sniff_picture<Source: Window>(
+    window: &mut Source,
     offset: u32,
     len: u32,
     front_cover: bool,
-) -> Result<Option<FoundPicture>, W::Error> {
+) -> Result<Option<FoundPicture>, Source::Error> {
     if len < IMAGE_MAGIC_BYTES as u32 {
         return Ok(None);
     }
@@ -658,11 +701,11 @@ pub(crate) async fn sniff_picture<W: Window>(
     }))
 }
 
-pub(crate) async fn text_source<W: Window>(
-    window: &mut W,
+pub(crate) async fn text_source<Source: Window>(
+    window: &mut Source,
     offset: u32,
     len: u32,
-) -> Result<&[u8], W::Error> {
+) -> Result<&[u8], Source::Error> {
     let len = len.min(MAX_TEXT_SOURCE_BYTES as u32) as usize;
 
     window.bytes(offset, len).await

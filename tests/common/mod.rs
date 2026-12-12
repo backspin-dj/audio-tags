@@ -6,7 +6,7 @@
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
-use backspin_audio_tags::{Container, ParsedTags, Unpaced, Window, read_tags};
+use backspin_audio_tags::{Container, Pacer, ParsedTags, Unpaced, Window, read_tags};
 
 pub const DEEP_COVER_BYTES: usize = 6_000;
 pub const BRIGHT_COVER_BYTES: usize = 5_000;
@@ -95,6 +95,34 @@ impl Window for BudgetedWindow {
     }
 }
 
+pub struct CountingPacer {
+    pub steps: u32,
+    pub limit: u32,
+}
+
+impl CountingPacer {
+    pub fn new(limit: u32) -> Self {
+        Self { steps: 0, limit }
+    }
+}
+
+impl Pacer for CountingPacer {
+    async fn step(&mut self) {
+        self.steps += 1;
+        assert!(self.steps < self.limit, "parser exceeded step limit");
+    }
+}
+
+pub fn poll_now<Output>(future: impl core::future::Future<Output = Output>) -> Output {
+    let mut context = Context::from_waker(Waker::noop());
+    let mut future = pin!(future);
+
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(output) => output,
+        Poll::Pending => unreachable!("test window and pacer never suspend"),
+    }
+}
+
 pub fn read_with_budget(
     container: Container,
     bytes: Vec<u8>,
@@ -103,16 +131,8 @@ pub fn read_with_budget(
     let mut tags = ParsedTags::new();
     let mut window = BudgetedWindow::new(bytes, max_fills);
     let mut pace = Unpaced;
-    let mut context = Context::from_waker(Waker::noop());
 
-    let result = {
-        let mut future = pin!(read_tags(&mut window, &mut pace, container, &mut tags));
-
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(result) => result,
-            Poll::Pending => unreachable!("BudgetedWindow and Unpaced never suspend"),
-        }
-    };
+    let result = poll_now(read_tags(&mut window, &mut pace, container, &mut tags));
 
     (tags, result)
 }
@@ -341,6 +361,13 @@ pub mod mpeg {
         (0..count).flat_map(|_| frame(bitrate_index)).collect()
     }
 
+    pub fn frame_with_header(header: [u8; 4], len: usize) -> Vec<u8> {
+        let mut bytes = header.to_vec();
+        bytes.resize(len, 0);
+
+        bytes
+    }
+
     pub fn xing_frame(bitrate_index: u8, total_frames: u32) -> Vec<u8> {
         let mut bytes = frame(bitrate_index);
         bytes[0x24..0x28].copy_from_slice(b"Xing");
@@ -408,6 +435,15 @@ pub mod flac {
 }
 
 pub mod wav {
+    pub const SUBFORMAT_PCM: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+    pub const SUBFORMAT_IEEE_FLOAT: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+
     pub fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut bytes = id.to_vec();
         bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -427,6 +463,28 @@ pub mod wav {
         body.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
         body.extend_from_slice(&block_align.to_le_bytes());
         body.extend_from_slice(&bits.to_le_bytes());
+        chunk(b"fmt ", &body)
+    }
+
+    pub fn extensible_format(
+        channels: u16,
+        sample_rate: u32,
+        bits: u16,
+        cb_size: u16,
+        subformat: &[u8; 16],
+    ) -> Vec<u8> {
+        let block_align = channels * bits.div_ceil(8);
+        let mut body = Vec::with_capacity(40);
+        body.extend_from_slice(&0xfffe_u16.to_le_bytes());
+        body.extend_from_slice(&channels.to_le_bytes());
+        body.extend_from_slice(&sample_rate.to_le_bytes());
+        body.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        body.extend_from_slice(&block_align.to_le_bytes());
+        body.extend_from_slice(&bits.to_le_bytes());
+        body.extend_from_slice(&cb_size.to_le_bytes());
+        body.extend_from_slice(&bits.to_le_bytes());
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.extend_from_slice(subformat);
         chunk(b"fmt ", &body)
     }
 

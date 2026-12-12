@@ -89,11 +89,12 @@ impl MusicalKey {
     pub const fn harmonic_index(self) -> u8 {
         const MAJOR_WHEEL: [u8; 12] = [7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5, 0];
         const MINOR_WHEEL: [u8; 12] = [4, 11, 6, 1, 8, 3, 10, 5, 0, 7, 2, 9];
-        let p = self.pitch as usize;
+
+        let pitch = self.pitch as usize;
 
         match self.mode {
-            MusicalMode::Minor => MINOR_WHEEL[p] * 2,
-            MusicalMode::Major => MAJOR_WHEEL[p] * 2 + 1,
+            MusicalMode::Minor => MINOR_WHEEL[pitch] * 2,
+            MusicalMode::Major => MAJOR_WHEEL[pitch] * 2 + 1,
         }
     }
 
@@ -162,17 +163,20 @@ fn classical_key(name: &str) -> Option<MusicalKey> {
         'B' => 11,
         _ => return None,
     };
+
     let rest = characters.as_str();
     let (shift, rest) = match rest.chars().next() {
         Some(accidental @ ('#' | '\u{266f}')) => (1, &rest[accidental.len_utf8()..]),
         Some(accidental @ ('b' | '\u{266d}')) => (11, &rest[accidental.len_utf8()..]),
         _ => (0, rest),
     };
+
     let mode = match rest {
         "" | "maj" | "major" => MusicalMode::Major,
         "m" | "min" | "minor" => MusicalMode::Minor,
         _ => return None,
     };
+
     let pitch = PitchClass::ALL[((natural + shift) % 12) as usize];
 
     Some(MusicalKey::new(pitch, mode))
@@ -189,6 +193,7 @@ fn wheel_key(name: &str) -> Option<MusicalKey> {
         .parse()
         .ok()
         .filter(|number| (1..=12).contains(number))?;
+
     // Each step around the wheel is a fifth (+7 semitones). (first_number, tonic_semitone, mode).
     let (first, tonic, mode) = match letter {
         "A" | "a" => (8, 9, MusicalMode::Minor),
@@ -197,6 +202,7 @@ fn wheel_key(name: &str) -> Option<MusicalKey> {
         "d" => (1, 0, MusicalMode::Major),
         _ => return None,
     };
+
     let fifths = (number + 12 - first) % 12;
     let pitch = PitchClass::ALL[((tonic + 7 * fifths) % 12) as usize];
 

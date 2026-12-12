@@ -2,14 +2,13 @@
 // Copyright 2026 Thomas Geraghty
 
 //! MP4 and M4A: atom tree walk for `mvhd`/`mdhd` duration, `ilst` metadata, freeform `----` tags, and `covr`.
-#![deny(unsafe_code)]
 
 use crate::{
     Pacer, ParsedTags, TagField, TagText, Window, be_u16, be_u32, be_u64, duration_of, fourcc,
     id3v1_genre, sniff_picture, text_source,
 };
 
-const MAX_DEPTH: usize = 8;
+const MAX_DEPTH: usize = 6;
 
 const MOOV: &[u8; 4] = b"moov";
 const MVHD: &[u8; 4] = b"mvhd";
@@ -55,23 +54,17 @@ struct Level {
     end: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Timing {
-    timescale: u32,
-    duration: u64,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TrackFindings {
-    sound: bool,
-    media: Option<Timing>,
+struct MediaFindings {
+    sound: Option<bool>,
+    duration_us: Option<u64>,
 }
 
-pub(crate) async fn read<W: Window>(
-    window: &mut W,
+pub(crate) async fn read<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     let file_len = window.file_len();
     let mut levels = [Level {
         scope: Scope::File,
@@ -80,7 +73,7 @@ pub(crate) async fn read<W: Window>(
     let mut depth = 1;
     let mut position = 0;
     let mut movie = None;
-    let mut track = TrackFindings::default();
+    let mut media = MediaFindings::default();
     let mut sound = None;
     let mut freeform = None;
 
@@ -94,8 +87,8 @@ pub(crate) async fn read<W: Window>(
                 break;
             }
 
-            if level.scope == Scope::Track && track.sound && sound.is_none() {
-                sound = track.media;
+            if level.scope == Scope::Media && media.sound == Some(true) && sound.is_none() {
+                sound = media.duration_us;
             }
 
             depth -= 1;
@@ -107,35 +100,44 @@ pub(crate) async fn read<W: Window>(
             position = level.end;
             continue;
         };
+
         let child = match (level.scope, atom.kind) {
             (Scope::File, kind) if is(&kind, MOOV) => Some((Scope::Movie, atom.body)),
-            (Scope::Movie, kind) if is(&kind, TRAK) => {
-                track = TrackFindings::default();
-                Some((Scope::Track, atom.body))
-            }
+            (Scope::Movie, kind) if is(&kind, TRAK) => Some((Scope::Track, atom.body)),
             (Scope::Movie, kind) if is(&kind, UDTA) => Some((Scope::UserData, atom.body)),
             (Scope::Movie | Scope::UserData, kind) if is(&kind, META) => {
                 meta_children(window, atom.body, atom.end)
                     .await?
                     .map(|children| (Scope::Meta, children))
             }
-            (Scope::Track, kind) if is(&kind, MDIA) => Some((Scope::Media, atom.body)),
+            (Scope::Track, kind) if is(&kind, MDIA) => {
+                media = MediaFindings::default();
+                Some((Scope::Media, atom.body))
+            }
             (Scope::Meta, kind) if is(&kind, ILST) => Some((Scope::ItemList, atom.body)),
             (Scope::ItemList, kind) => {
                 freeform = None;
                 Some((Scope::Item(kind), atom.body))
             }
             (Scope::Movie, kind) if is(&kind, MVHD) => {
-                movie = timing(window, atom.body, atom.end).await?;
+                if movie.is_none() {
+                    movie = timing(window, atom.body, atom.end).await?;
+                }
+
                 None
             }
             (Scope::Media, kind) if is(&kind, MDHD) => {
-                track.media = timing(window, atom.body, atom.end).await?;
+                if media.duration_us.is_none() {
+                    media.duration_us = timing(window, atom.body, atom.end).await?;
+                }
+
                 None
             }
             (Scope::Media, kind) if is(&kind, HDLR) => {
-                track.sound =
-                    atom.body_len() >= 12 && window.bytes(atom.body + 8, 4).await? == b"soun";
+                if media.sound.is_none() && atom.body_len() >= 12 {
+                    media.sound = Some(window.bytes(atom.body + 8, 4).await? == b"soun");
+                }
+
                 None
             }
             (Scope::Item(item), kind) if is(&item, FREEFORM) && is(&kind, NAME) => {
@@ -159,7 +161,9 @@ pub(crate) async fn read<W: Window>(
         };
 
         match child {
-            Some((scope, children)) if depth < MAX_DEPTH => {
+            Some((scope, children)) => {
+                debug_assert!(depth < MAX_DEPTH);
+
                 levels[depth] = Level {
                     scope,
                     end: atom.end,
@@ -167,13 +171,11 @@ pub(crate) async fn read<W: Window>(
                 depth += 1;
                 position = children;
             }
-            Some(_) | None => position = atom.end,
+            None => position = atom.end,
         }
     }
 
-    tags.duration_us = sound
-        .or(movie)
-        .and_then(|timing| duration_of(timing.duration, timing.timescale));
+    tags.offer_stream(sound.or(movie), None);
 
     Ok(())
 }
@@ -191,18 +193,19 @@ impl Atom {
     }
 }
 
-async fn atom_at<W: Window>(
-    window: &mut W,
+async fn atom_at<Source: Window>(
+    window: &mut Source,
     position: u32,
     level: Level,
     top_level: bool,
-) -> Result<Option<Atom>, W::Error> {
+) -> Result<Option<Atom>, Source::Error> {
     debug_assert!(level.end - position >= 8);
 
     let header = window.bytes(position, 8).await?;
     let size = be_u32(&header[..4]);
     let kind = fourcc(&header[4..8]);
     let remaining = level.end - position;
+
     let (header_len, size) = match size {
         0 if top_level => (8, remaining),
         0 => return Ok(None),
@@ -239,11 +242,11 @@ fn is(kind: &[u8; 4], wanted: &[u8; 4]) -> bool {
 }
 
 /// QuickTime `meta` omits the 4-byte version/flags header and starts directly with a `hdlr` child.
-async fn meta_children<W: Window>(
-    window: &mut W,
+async fn meta_children<Source: Window>(
+    window: &mut Source,
     body: u32,
     end: u32,
-) -> Result<Option<u32>, W::Error> {
+) -> Result<Option<u32>, Source::Error> {
     let len = end - body;
 
     if len < 4 {
@@ -261,28 +264,20 @@ async fn meta_children<W: Window>(
     Ok(Some(body + 4))
 }
 
-async fn timing<W: Window>(
-    window: &mut W,
+async fn timing<Source: Window>(
+    window: &mut Source,
     body: u32,
     end: u32,
-) -> Result<Option<Timing>, W::Error> {
-    if end - body < 20 {
+) -> Result<Option<u64>, Source::Error> {
+    let len = end - body;
+
+    if len < 20 {
         return Ok(None);
     }
 
     let version = window.bytes(body, 1).await?[0];
     let (timescale, duration) = match version {
-        1 if end - body >= 32 => {
-            let fields = window.bytes(body + 20, 12).await?;
-            let duration = be_u64(&fields[4..12]);
-
-            (
-                be_u32(&fields[..4]),
-                (duration != u64::MAX).then_some(duration),
-            )
-        }
-        1 => return Ok(None),
-        _ => {
+        0 => {
             let fields = window.bytes(body + 12, 8).await?;
             let duration = be_u32(&fields[4..8]);
 
@@ -291,21 +286,30 @@ async fn timing<W: Window>(
                 (duration != u32::MAX).then_some(u64::from(duration)),
             )
         }
+        1 if len >= 32 => {
+            let fields = window.bytes(body + 20, 12).await?;
+            let duration = be_u64(&fields[4..12]);
+
+            (
+                be_u32(&fields[..4]),
+                (duration != u64::MAX).then_some(duration),
+            )
+        }
+        _ => return Ok(None),
     };
 
-    Ok(duration
-        .filter(|duration| *duration > 0 && timescale > 0)
-        .map(|duration| Timing {
-            timescale,
-            duration,
-        }))
+    if timescale == 0 {
+        return Ok(None);
+    }
+
+    Ok(duration.and_then(|units| duration_of(units, timescale)))
 }
 
-async fn freeform_field<W: Window>(
-    window: &mut W,
+async fn freeform_field<Source: Window>(
+    window: &mut Source,
     body: u32,
     end: u32,
-) -> Result<Option<TagField>, W::Error> {
+) -> Result<Option<TagField>, Source::Error> {
     let len = end - body;
 
     if !(4..=20).contains(&len) {
@@ -325,14 +329,14 @@ async fn freeform_field<W: Window>(
     )
 }
 
-async fn read_item<W: Window>(
-    window: &mut W,
+async fn read_item<Source: Window>(
+    window: &mut Source,
     item: [u8; 4],
     freeform: Option<TagField>,
     body: u32,
     end: u32,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     if end - body < DATA_PREFIX_LEN {
         return Ok(());
     }

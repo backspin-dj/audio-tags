@@ -2,7 +2,6 @@
 // Copyright 2026 Thomas Geraghty
 
 //! MP3: ID3v2 front tag, ID3v1 trailer fallback, and MPEG frame sync / Xing / Info / VBRI / CBR duration & bitrate.
-#![deny(unsafe_code)]
 
 use crate::{Pacer, ParsedTags, Window, be_u32, duration_of, fourcc, id3, kilobits_per_second};
 
@@ -11,22 +10,21 @@ const POSITIONS_PER_STEP: u32 = 256;
 const RUN_FRAMES: u8 = 3;
 const MISSES_ALLOWED: u8 = 10;
 const VBR_PROBE_LEN: usize = 0x40;
-const XING_OFFSETS: [usize; 6] = [0x0d, 0x15, 0x24, 0x0b, 0x13, 0x22];
 const VBRI_OFFSET: usize = 0x24;
 
-pub(crate) async fn read<W: Window>(
-    window: &mut W,
+pub(crate) async fn read<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     let file_len = window.file_len();
     let audio_start = id3::read_v2(window, pace, 0, file_len, tags)
         .await?
         .unwrap_or(0);
     let mut audio_end = file_len;
 
-    if (tags.title.is_empty() || tags.artist.is_empty()) && id3::read_v1(window, tags).await? {
-        audio_end -= 128;
+    if id3::read_v1(window, audio_start, tags).await? {
+        audio_end -= id3::V1_LEN;
     }
 
     if audio_start >= audio_end {
@@ -36,28 +34,32 @@ pub(crate) async fn read<W: Window>(
     let Some(run) = find_run(window, pace, audio_start, audio_end).await? else {
         return Ok(());
     };
+
     let audio_bytes = audio_end - run.offset;
     let frames = vbr_frame_count(window, &run, audio_bytes).await?;
     let header = run.header;
 
-    match frames {
+    let (duration_us, bitrate_kbps) = match frames {
         Some(frames) => {
-            tags.duration_us = duration_of(
+            let duration_us = duration_of(
                 u64::from(frames) * header.samples_per_frame(),
                 header.sample_rate,
             );
-            tags.bitrate_kbps = tags
-                .duration_us
-                .and_then(|duration| kilobits_per_second(audio_bytes, duration));
+            let bitrate_kbps =
+                duration_us.and_then(|duration| kilobits_per_second(audio_bytes, duration));
+
+            (duration_us, bitrate_kbps)
         }
         None if run.constant_bitrate => {
             let bits_per_second = u32::from(header.bitrate_kbps) * 1000;
+            let duration_us = duration_of(u64::from(audio_bytes) * 8, bits_per_second);
 
-            tags.duration_us = duration_of(u64::from(audio_bytes) * 8, bits_per_second);
-            tags.bitrate_kbps = Some(header.bitrate_kbps);
+            (duration_us, Some(header.bitrate_kbps))
         }
-        None => {}
-    }
+        None => (None, None),
+    };
+
+    tags.offer_stream(duration_us, bitrate_kbps);
 
     Ok(())
 }
@@ -201,6 +203,18 @@ impl FrameHeader {
     fn mono(&self) -> bool {
         self.bytes[3] >> 6 == 3
     }
+
+    fn has_crc(&self) -> bool {
+        self.bytes[1] & 1 == 0
+    }
+
+    fn xing_offset(&self) -> usize {
+        match (self.version, self.mono()) {
+            (MpegVersion::Mpeg1, false) => 0x24,
+            (MpegVersion::Mpeg1, true) | (MpegVersion::Mpeg2 | MpegVersion::Mpeg25, false) => 0x15,
+            (MpegVersion::Mpeg2 | MpegVersion::Mpeg25, true) => 0x0d,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,12 +224,12 @@ struct Run {
     constant_bitrate: bool,
 }
 
-async fn find_run<W: Window>(
-    window: &mut W,
+async fn find_run<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     start: u32,
     end: u32,
-) -> Result<Option<Run>, W::Error> {
+) -> Result<Option<Run>, Source::Error> {
     debug_assert!(start < end);
 
     let search_end = start + MAX_SYNC_SEARCH.min(end - start);
@@ -236,11 +250,11 @@ async fn find_run<W: Window>(
     Ok(None)
 }
 
-async fn run_at<W: Window>(
-    window: &mut W,
+async fn run_at<Source: Window>(
+    window: &mut Source,
     candidate: u32,
     end: u32,
-) -> Result<Option<Run>, W::Error> {
+) -> Result<Option<Run>, Source::Error> {
     debug_assert!(candidate < end);
 
     let Some(first) = header_at(window, candidate, end).await? else {
@@ -279,11 +293,11 @@ async fn run_at<W: Window>(
     }))
 }
 
-async fn header_at<W: Window>(
-    window: &mut W,
+async fn header_at<Source: Window>(
+    window: &mut Source,
     position: u32,
     end: u32,
-) -> Result<Option<FrameHeader>, W::Error> {
+) -> Result<Option<FrameHeader>, Source::Error> {
     debug_assert!(position <= end);
 
     if end - position < 4 {
@@ -295,21 +309,33 @@ async fn header_at<W: Window>(
     Ok(FrameHeader::parse(fourcc(bytes)))
 }
 
-async fn vbr_frame_count<W: Window>(
-    window: &mut W,
+async fn vbr_frame_count<Source: Window>(
+    window: &mut Source,
     run: &Run,
     audio_bytes: u32,
-) -> Result<Option<u32>, W::Error> {
+) -> Result<Option<u32>, Source::Error> {
+    if run.header.layer != MpegLayer::Layer3 {
+        return Ok(None);
+    }
+
     let probe_len = VBR_PROBE_LEN.min(run.header.frame_len() as usize);
     let frame = window.bytes(run.offset, probe_len).await?;
     let marker_at = |offset: usize, marker: &[u8; 4]| frame.get(offset..offset + 4) == Some(marker);
     let field_at = |offset: usize| frame.get(offset..offset + 4).map(be_u32);
-    let xing = XING_OFFSETS
+
+    let base = run.header.xing_offset();
+    let offsets: &[usize] = if run.header.has_crc() {
+        &[base + 2, base]
+    } else {
+        &[base]
+    };
+    let xing = offsets
         .iter()
-        .find(|offset| marker_at(**offset, b"Xing") || marker_at(**offset, b"Info"));
+        .copied()
+        .find(|&offset| marker_at(offset, b"Xing") || marker_at(offset, b"Info"));
 
     let frames = match xing {
-        Some(&offset) => field_at(offset + 4)
+        Some(offset) => field_at(offset + 4)
             .filter(|flags| flags & 1 != 0)
             .and_then(|_| field_at(offset + 8)),
         None if marker_at(VBRI_OFFSET, b"VBRI") => field_at(VBRI_OFFSET + 14),

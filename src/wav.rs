@@ -2,7 +2,6 @@
 // Copyright 2026 Thomas Geraghty
 
 //! WAV: `RIFF` `WAVE` chunks (`fmt `, `data`, `LIST/INFO`, and `id3 `/`ID3 `).
-#![deny(unsafe_code)]
 
 use crate::{
     Pacer, ParsedTags, TagField, TagText, Window, duration_of, fourcc, id3, le_u16, le_u32,
@@ -10,10 +9,17 @@ use crate::{
 };
 
 const CHUNK_HEADER_LEN: u32 = 8;
-const FMT_READ_LEN: u32 = 26;
+const FMT_MIN_LEN: u32 = 16;
+const FMT_EXTENSIBLE_LEN: u32 = 40;
 const FORMAT_PCM: u16 = 1;
 const FORMAT_IEEE_FLOAT: u16 = 3;
 const FORMAT_EXTENSIBLE: u16 = 0xfffe;
+const SUBFORMAT_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+const SUBFORMAT_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SampleFormat {
@@ -22,11 +28,11 @@ struct SampleFormat {
     block_align: u16,
 }
 
-pub(crate) async fn read<W: Window>(
-    window: &mut W,
+pub(crate) async fn read<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     let file_len = window.file_len();
 
     if file_len < 12 {
@@ -64,13 +70,15 @@ pub(crate) async fn read<W: Window>(
 
         match &id {
             b"data" => {
-                if stated == 0 || stated == u32::MAX {
+                if stated == u32::MAX {
                     break;
                 }
 
-                data_len = Some(end - body);
+                if stated > 0 && end > body && data_len.is_none() {
+                    data_len = Some(end - body);
+                }
             }
-            b"fmt " => format = read_format(window, body, end).await?,
+            b"fmt " if format.is_none() => format = read_format(window, body, end).await?,
             b"LIST" => read_info(window, pace, body, end, tags).await?,
             b"id3 " | b"ID3 " => {
                 id3::read_v2(window, pace, body, end, tags).await?;
@@ -89,39 +97,48 @@ pub(crate) async fn read<W: Window>(
 
     if let (Some(format), Some(data_len)) = (format, data_len) {
         let frames = u64::from(data_len / u32::from(format.block_align));
-
-        tags.duration_us = duration_of(frames, format.sample_rate);
-        tags.bitrate_kbps = u16::try_from(u64::from(format.byte_rate) * 8 / 1000)
+        let duration_us = duration_of(frames, format.sample_rate);
+        let bitrate_kbps = u16::try_from(u64::from(format.byte_rate) * 8 / 1000)
             .ok()
             .filter(|kbps| *kbps > 0);
+
+        tags.offer_stream(duration_us, bitrate_kbps);
     }
 
     Ok(())
 }
 
-async fn read_format<W: Window>(
-    window: &mut W,
+async fn read_format<Source: Window>(
+    window: &mut Source,
     body: u32,
     end: u32,
-) -> Result<Option<SampleFormat>, W::Error> {
-    let len = (end - body).min(FMT_READ_LEN);
+) -> Result<Option<SampleFormat>, Source::Error> {
+    let chunk_len = end - body;
 
-    if len < 16 {
+    if chunk_len < FMT_MIN_LEN {
         return Ok(None);
     }
 
-    let fields = window.bytes(body, len as usize).await?;
+    let read_len = chunk_len.min(FMT_EXTENSIBLE_LEN) as usize;
+    let fields = window.bytes(body, read_len).await?;
     let tag = le_u16(&fields[0..2]);
     let channels = le_u16(&fields[2..4]);
     let sample_rate = le_u32(&fields[4..8]);
     let byte_rate = le_u32(&fields[8..12]);
     let block_align = le_u16(&fields[12..14]);
     let bits = le_u16(&fields[14..16]);
-    let tag = match (tag, fields.get(24..26)) {
-        (FORMAT_EXTENSIBLE, Some(sub_format)) => le_u16(sub_format),
-        (tag, _) => tag,
+
+    let uncompressed = match tag {
+        FORMAT_PCM | FORMAT_IEEE_FLOAT => true,
+        FORMAT_EXTENSIBLE if chunk_len >= FMT_EXTENSIBLE_LEN => {
+            let cb_size = le_u16(&fields[16..18]);
+            let subformat = &fields[24..40];
+
+            cb_size >= 22 && (subformat == SUBFORMAT_PCM || subformat == SUBFORMAT_IEEE_FLOAT)
+        }
+        _ => false,
     };
-    let uncompressed = tag == FORMAT_PCM || tag == FORMAT_IEEE_FLOAT;
+
     let aligned = channels > 0
         && bits > 0
         && u32::from(block_align) == u32::from(channels) * u32::from(bits).div_ceil(8)
@@ -136,13 +153,13 @@ async fn read_format<W: Window>(
     )
 }
 
-async fn read_info<W: Window>(
-    window: &mut W,
+async fn read_info<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     body: u32,
     end: u32,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     debug_assert!(body <= end);
 
     if end - body < 4 || window.bytes(body, 4).await? != b"INFO" {
@@ -169,6 +186,7 @@ async fn read_info<W: Window>(
         }
 
         let text_end = text_start + stated;
+
         let field = match &id {
             b"INAM" => Some(TagField::Title),
             b"IART" => Some(TagField::Artist),
@@ -183,7 +201,7 @@ async fn read_info<W: Window>(
         if let Some(field) = field {
             let stored = text_source(window, text_start, stated).await?;
 
-            text.set_utf8_or_latin1(stored);
+            text.set_utf8_or_latin1(stored, stated > stored.len() as u32);
             tags.offer(field, &text);
         }
 

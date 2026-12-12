@@ -15,7 +15,7 @@ Built for embedded, real-time, and desktop audio pipelines (SH-4, ARM Cortex-M, 
 - **Zero `unsafe` and zero floating point** - `#![forbid(unsafe_code)]`, integer-only math (no soft-float helpers on no-FPU targets like SH-4A, no `u128` division).
 - **Windowed random access (`Window`)** - reads only headers, metadata blocks, and trailers through a caller-supplied async byte window (e.g., a DMA block cache on embedded hardware or a small stack-buffered `File` on desktop) without loading whole audio files into memory.
 - **Cooperative pacing (`Pacer`)** - yields periodically during long tag walks and MPEG frame sync scans so single-threaded embedded executors stay responsive.
-- **First-valid-offer precedence** - primary tags outrank fallbacks automatically (ID3v2 over ID3v1, WAV `LIST/INFO` before `id3 `, front cover preferred over secondary pictures).
+- **First-valid-offer precedence** - each field keeps the first valid value encountered (MP3 ID3v2 before ID3v1; FLAC optional leading ID3v2 before `VORBIS_COMMENT`; WAV `LIST/INFO` and `id3 ` / AIFF text and `ID3 ` in physical chunk order; front cover preferred over secondary pictures).
 - **Fuzz-hardened boundary validation** - validates untrusted container lengths, 64-bit MP4 atoms, syncsafe integers, and unsynchronisation at the file boundary; verified against 10,000+ mutated and random inputs with zero panics and bounded step counts.
 
 ## Supported Formats & Fields
@@ -24,16 +24,16 @@ Built for embedded, real-time, and desktop audio pipelines (SH-4, ARM Cortex-M, 
 
 | Container | Extensions | Tags & Artwork | Duration & Bitrate |
 | --- | --- | --- | --- |
-| **MP3** | `.mp3` | ID3v2.2 / v2.3 / v2.4 (Latin-1, UTF-16 BOM/BE, UTF-8; tag-wide & frame unsynchronisation; extended headers & footers; iTunes plain v2.4 frame sizes; `APIC`/`PIC`), ID3v1 / 1.1 fallback | MPEG-1/2/2.5 Layer I–III frame run sync; Xing / Info / VBRI frame count; CBR fallback |
-| **FLAC** | `.flac` | Optional leading ID3v2 tag, `VORBIS_COMMENT` (UTF-8), `PICTURE` | `STREAMINFO` (20-bit sample rate, 36-bit total samples) + average bitrate from audio payload |
-| **WAV** | `.wav` | `LIST/INFO` (UTF-8 with Latin-1 fallback), `id3 ` / `ID3 ` chunk | `fmt ` (PCM, IEEE float, extensible) + `data` chunk length |
-| **AIFF / AIFC** | `.aif`, `.aiff` | `NAME`, `AUTH`, `ANNO` (Mac OS Roman), `ID3 ` / `id3 ` chunk | `COMM` (80-bit IEEE extended sample rate decoded in integer math) reconciled with `SSND` length |
+| **MP3** | `.mp3` | ID3v2.2 / v2.3 / v2.4 (Latin-1, UTF-16 BOM/BE, UTF-8; tag-wide & frame unsynchronisation; extended headers & footers; iTunes plain v2.4 frame sizes; `APIC`/`PIC`), ID3v1 / 1.1 fallback | MPEG-1/2/2.5 Layer I-III frame run sync; Xing / Info / VBRI frame count; CBR fallback |
+| **FLAC** | `.flac` | Optional leading ID3v2 tag (takes precedence where present), `VORBIS_COMMENT` (UTF-8), `PICTURE` | `STREAMINFO` (20-bit sample rate, 36-bit total samples) + average bitrate from audio payload |
+| **WAV** | `.wav` | `LIST/INFO` (UTF-8 with Latin-1 fallback) and `id3 ` / `ID3 ` chunks (in chunk order) | `fmt ` (PCM, IEEE float, extensible) + `data` chunk length |
+| **AIFF / AIFC** | `.aif`, `.aiff` | `NAME`, `AUTH`, `ANNO` (Mac OS Roman) and `ID3 ` / `id3 ` chunks (in chunk order) | `COMM` (80-bit IEEE extended sample rate decoded in integer math) reconciled with `SSND` length |
 | **MP4 / M4A** | `.m4a`, `.mp4` | 32- & 64-bit atom walk (`moov` before or after `mdat`), `ilst` (UTF-8 / UTF-16BE), QuickTime `meta`, `gnre`, `tmpo`, `trkn`, freeform `----` (`initialkey`/`KEY`/`BPM`), `covr` | Sound-track `mdhd` duration (v0 32-bit & v1 64-bit) with `mvhd` fallback |
 
 ### Extracted Fields (`ParsedTags`)
 
 - **Text (UTF-8, trimmed, up to `MAX_TAG_TEXT_BYTES = 256` bytes):** `title`, `artist`, `album`, `genre` (with ID3v1/Winamp numeric genre resolution), `comment`
-- **Numeric / DJ metadata:** `bpm_hundredths` (e.g. `128.5` → `12_850`), `key` (`MusicalKey`: classical `Am`/`C#m`/`Eb`/`F♯`, Camelot `1A`–`12B`, Open Key `1m`–`12d`), `year`, `track_number`
+- **Numeric / DJ metadata:** `bpm_hundredths` (e.g. `128.5` -> `12_850`), `key` (`MusicalKey`: classical `Am`/`C#m`/`Eb`/`F♯`, Camelot `1A`-`12B`, Open Key `1m`-`12d`), `year`, `track_number`
 - **Stream properties:** `duration_us`, `bitrate_kbps`
 - **Artwork:** `picture` (`FoundPicture { artwork: EmbeddedArtwork { offset, len, format }, front_cover }`) with magic-byte sniffing for JPEG and PNG
 
@@ -72,13 +72,15 @@ Implement `Window` for your file or block-cache reader and `Pacer` to yield coop
 ```rust
 use backspin_audio_tags::{Container, Pacer, ParsedTags, Window, read_tags};
 
-async fn scan_file<W: Window>(
-    window: &mut W,
+async fn scan_file<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     container: Container,
-) -> Result<ParsedTags, W::Error> {
+) -> Result<ParsedTags, Source::Error> {
     let mut tags = ParsedTags::new();
+
     read_tags(window, pace, container, &mut tags).await?;
+
     Ok(tags)
 }
 ```

@@ -2,7 +2,6 @@
 // Copyright 2026 Thomas Geraghty
 
 //! AIFF and AIFC: `FORM` chunks (`COMM` with 80-bit extended sample rate, `SSND`, `NAME`/`AUTH`/`ANNO`, `ID3 `).
-#![deny(unsafe_code)]
 
 use crate::{
     Pacer, ParsedTags, TagField, TagText, Window, be_u16, be_u32, be_u64, duration_of, fourcc, id3,
@@ -10,7 +9,8 @@ use crate::{
 };
 
 const CHUNK_HEADER_LEN: u32 = 8;
-const COMM_READ_LEN: u32 = 22;
+const COMM_MIN_LEN: u32 = 18;
+const AIFC_COMM_MIN_LEN: u32 = 22;
 const UNCOMPRESSED: [&[u8; 4]; 7] = [
     b"NONE", b"sowt", b"twos", b"raw ", b"in24", b"in32", b"fl32",
 ];
@@ -24,11 +24,11 @@ struct Common {
     uncompressed: bool,
 }
 
-pub(crate) async fn read<W: Window>(
-    window: &mut W,
+pub(crate) async fn read<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     let file_len = window.file_len();
 
     if file_len < 12 {
@@ -71,8 +71,10 @@ pub(crate) async fn read<W: Window>(
         let end = body + stated.min(form_end - body);
 
         match &id {
-            b"COMM" => common = read_common(window, body, end, compressed_form).await?,
-            b"SSND" if end - body >= 8 => {
+            b"COMM" if common.is_none() => {
+                common = read_common(window, body, end, compressed_form).await?;
+            }
+            b"SSND" if sound_bytes.is_none() && end - body >= 8 => {
                 let offset = be_u32(window.bytes(body, 4).await?);
 
                 sound_bytes = Some((end - body - 8).saturating_sub(offset));
@@ -111,51 +113,68 @@ pub(crate) async fn read<W: Window>(
 }
 
 fn apply_stream(common: Common, sound_bytes: Option<u32>, tags: &mut ParsedTags) {
-    let frame_bytes = u32::from(common.channels) * u32::from(common.sample_size).div_ceil(8);
-    let frames = match sound_bytes {
-        Some(bytes) if common.uncompressed && frame_bytes > 0 => {
-            common.sample_frames.min(bytes / frame_bytes)
-        }
-        Some(_) | None => common.sample_frames,
+    let (duration_us, bitrate_kbps) = if common.uncompressed {
+        let frame_bytes = u32::from(common.channels) * u32::from(common.sample_size).div_ceil(8);
+        let frames = match sound_bytes {
+            Some(bytes) => common.sample_frames.min(bytes / frame_bytes),
+            None => common.sample_frames,
+        };
+        let duration_us = duration_of(u64::from(frames), common.sample_rate);
+        let bitrate_kbps =
+            u16::try_from(u64::from(common.sample_rate) * u64::from(frame_bytes) * 8 / 1000)
+                .ok()
+                .filter(|kbps| *kbps > 0);
+
+        (duration_us, bitrate_kbps)
+    } else {
+        let duration_us = duration_of(u64::from(common.sample_frames), common.sample_rate);
+        let bitrate_kbps = sound_bytes
+            .zip(duration_us)
+            .and_then(|(bytes, duration)| kilobits_per_second(bytes, duration));
+
+        (duration_us, bitrate_kbps)
     };
 
-    tags.duration_us = duration_of(u64::from(frames), common.sample_rate);
-    tags.bitrate_kbps = if common.uncompressed {
-        u16::try_from(u64::from(common.sample_rate) * u64::from(frame_bytes) * 8 / 1000)
-            .ok()
-            .filter(|kbps| *kbps > 0)
-    } else {
-        sound_bytes
-            .zip(tags.duration_us)
-            .and_then(|(bytes, duration)| kilobits_per_second(bytes, duration))
-    };
+    tags.offer_stream(duration_us, bitrate_kbps);
 }
 
-async fn read_common<W: Window>(
-    window: &mut W,
+async fn read_common<Source: Window>(
+    window: &mut Source,
     body: u32,
     end: u32,
     compressed_form: bool,
-) -> Result<Option<Common>, W::Error> {
-    let len = (end - body).min(COMM_READ_LEN);
+) -> Result<Option<Common>, Source::Error> {
+    let min_len = if compressed_form {
+        AIFC_COMM_MIN_LEN
+    } else {
+        COMM_MIN_LEN
+    };
 
-    if len < 18 {
+    if end - body < min_len {
         return Ok(None);
     }
 
-    let fields = window.bytes(body, len as usize).await?;
-    let uncompressed = match (compressed_form, fields.get(18..22)) {
-        (false, _) => true,
-        (true, Some(compression)) => UNCOMPRESSED
-            .iter()
-            .any(|kind| kind.as_slice() == compression),
-        (true, None) => false,
+    let fields = window.bytes(body, min_len as usize).await?;
+    let channels = be_u16(&fields[0..2]);
+    let sample_frames = be_u32(&fields[2..6]);
+    let sample_size = be_u16(&fields[6..8]);
+    let Some(sample_rate) = extended_rate(&fields[8..18]) else {
+        return Ok(None);
     };
 
-    Ok(extended_rate(&fields[8..18]).map(|sample_rate| Common {
-        channels: be_u16(&fields[0..2]),
-        sample_frames: be_u32(&fields[2..6]),
-        sample_size: be_u16(&fields[6..8]),
+    let uncompressed = !compressed_form
+        || UNCOMPRESSED
+            .iter()
+            .any(|kind| kind.as_slice() == &fields[18..22]);
+
+    if channels == 0 || (uncompressed && sample_size == 0) {
+        return Ok(None);
+    }
+
+    Ok(Some(Common {
+        channels,
+        sample_frames,
+        sample_size,
         sample_rate,
         uncompressed,
     }))

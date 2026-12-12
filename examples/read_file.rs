@@ -44,8 +44,10 @@ impl FileWindow {
     }
 
     fn ensure_loaded(&mut self, offset: u32, len: usize) -> io::Result<&[u8]> {
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "read length overflow"))?;
         let end = offset
-            .checked_add(len as u32)
+            .checked_add(len_u32)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "offset overflow"))?;
 
         if end > self.file_len {
@@ -60,13 +62,16 @@ impl FileWindow {
 
         if !hit {
             self.file.seek(SeekFrom::Start(u64::from(offset)))?;
+
             let mut filled = 0;
 
             while filled < WINDOW_BYTES {
                 let n = self.file.read(&mut self.buf[filled..])?;
+
                 if n == 0 {
                     break;
                 }
+
                 filled += n;
             }
 
@@ -75,7 +80,8 @@ impl FileWindow {
         }
 
         let start = (offset - self.buf_start) as usize;
-        self.buf
+
+        self.buf[..self.buf_len]
             .get(start..start + len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "short read"))
     }
@@ -99,6 +105,7 @@ impl Window for FileWindow {
 
         let available = (self.file_len - offset) as usize;
         let len = max.min(available).min(WINDOW_BYTES);
+
         self.ensure_loaded(offset, len)
     }
 }
@@ -106,8 +113,10 @@ impl Window for FileWindow {
 fn main() -> ExitCode {
     let Some(arg) = env::args().nth(1) else {
         eprintln!("usage: cargo run --example read_file -- <audio-file>");
+
         return ExitCode::FAILURE;
     };
+
     let path = Path::new(&arg);
     let Some(container) = path
         .extension()
@@ -115,6 +124,7 @@ fn main() -> ExitCode {
         .and_then(Container::from_extension)
     else {
         eprintln!("unsupported extension: {}", path.display());
+
         return ExitCode::FAILURE;
     };
 
@@ -122,15 +132,18 @@ fn main() -> ExitCode {
         Ok(window) => window,
         Err(err) => {
             eprintln!("failed to open {}: {err}", path.display());
+
             return ExitCode::FAILURE;
         }
     };
+
     let mut pace = Unpaced;
     let mut tags = ParsedTags::new();
     let mut cx = Context::from_waker(Waker::noop());
 
     let result = {
         let mut fut = pin!(read_tags(&mut window, &mut pace, container, &mut tags));
+
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(result) => result,
             Poll::Pending => unreachable!("FileWindow and Unpaced never suspend"),
@@ -139,6 +152,7 @@ fn main() -> ExitCode {
 
     if let Err(err) = result {
         eprintln!("I/O error while reading tags: {err}");
+
         return ExitCode::FAILURE;
     }
 

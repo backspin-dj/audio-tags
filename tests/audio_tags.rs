@@ -3,15 +3,18 @@
 
 mod common;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use backspin_audio_tags::{
     Container, EmbeddedArtwork, FoundPicture, ImageFormat, MAX_TAG_TEXT_BYTES, MusicalKey,
-    MusicalMode, PitchClass, image_format, parse_musical_key, read_slice,
+    MusicalMode, ParsedTags, PitchClass, SliceWindow, TagText, Unpaced, image_format,
+    parse_musical_key, read_slice, read_tags,
 };
 use common::id3::{self, Encoding, V1};
 use common::{
-    BRIGHT_COVER_BYTES, BudgetError, DEEP_COVER_BYTES, LEAD_COVER_BYTES, aiff, bright_flac,
-    deep_mp3, flac, jpeg, lead_m4a, loop_wav, mp4, mpeg, offset_of, pad_aiff, png,
-    read_with_budget, wav,
+    BRIGHT_COVER_BYTES, BudgetError, CountingPacer, DEEP_COVER_BYTES, LEAD_COVER_BYTES, aiff,
+    bright_flac, deep_mp3, flac, jpeg, lead_m4a, loop_wav, mp4, mpeg, offset_of, pad_aiff, png,
+    poll_now, read_with_budget, wav,
 };
 
 fn tagged_mp3(audio: Vec<u8>) -> Vec<u8> {
@@ -995,4 +998,873 @@ fn should_handle_64_bit_atoms_quicktime_meta_freeform_keys_and_malformed_sizes()
         read_slice(&short_meta, Container::Mp4).title.as_str(),
         "Reached"
     );
+}
+
+// --- Phase 5 regressions ---
+
+fn hash_of<Value: Hash>(value: &Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+
+    hasher.finish()
+}
+
+#[test]
+fn should_compare_hash_and_debug_tag_text_by_trimmed_contents_ignoring_stale_tail_bytes() {
+    let mut tags = read_slice(&deep_mp3(), Container::Mp3);
+    assert!(!tags.title.is_empty());
+
+    tags.title.clear();
+
+    assert_eq!(tags.title, TagText::new());
+    assert_eq!(hash_of(&tags.title), hash_of(&TagText::new()));
+    assert_eq!(format!("{:?}", tags.title), "\"\"");
+
+    let first_order = flac::stream(
+        &[],
+        &[
+            (0, flac::streaminfo(44_100, 44_100)),
+            (
+                4,
+                flac::comments("v", &["TITLE=Much Longer Track Title", "ARTIST=Short"]),
+            ),
+        ],
+        64,
+    );
+    let second_order = flac::stream(
+        &[],
+        &[
+            (0, flac::streaminfo(44_100, 44_100)),
+            (
+                4,
+                flac::comments("v", &["ARTIST=  Short  ", "TITLE=Much Longer Track Title"]),
+            ),
+        ],
+        64,
+    );
+
+    let tags_a = read_slice(&first_order, Container::Flac);
+    let tags_b = read_slice(&second_order, Container::Flac);
+
+    assert_eq!(tags_a, tags_b);
+    assert_eq!(hash_of(&tags_a.artist), hash_of(&tags_b.artist));
+    assert_eq!(format!("{:?}", tags_a.artist), "\"Short\"");
+
+    let window = SliceWindow::new(b"abc");
+    let copied = window;
+    let cloned = copied;
+
+    assert!(format!("{cloned:?}").contains("SliceWindow"));
+}
+
+#[test]
+fn should_probe_xing_info_crc_offsets_vbri_mpeg2_25_and_skip_vbr_on_layer_1_and_2() {
+    fn with_xing(mut frame: Vec<u8>, offset: usize, marker: &[u8; 4], frames: u32) -> Vec<u8> {
+        frame[offset..offset + 4].copy_from_slice(marker);
+        frame[offset + 4..offset + 8].copy_from_slice(&1_u32.to_be_bytes());
+        frame[offset + 8..offset + 12].copy_from_slice(&frames.to_be_bytes());
+
+        frame
+    }
+
+    // CRC-protected MPEG-1 Layer III stereo: Xing shifted by 2 bytes to 0x26.
+    let crc_stereo = [0xff, 0xfa, 0x90, 0x00];
+    let crc_shifted = [
+        with_xing(
+            mpeg::frame_with_header(crc_stereo, 417),
+            0x26,
+            b"Xing",
+            1_000,
+        ),
+        (0..999)
+            .flat_map(|_| mpeg::frame_with_header(crc_stereo, 417))
+            .collect(),
+    ]
+    .concat();
+    let shifted_tags = read_slice(&tagged_mp3(crc_shifted), Container::Mp3);
+
+    assert_eq!(shifted_tags.duration_us, Some(26_122_448));
+
+    // CRC-protected MPEG-1 Layer III stereo: unshifted LAME Info fallback at 0x24.
+    let crc_unshifted = [
+        with_xing(mpeg::frame_with_header(crc_stereo, 417), 0x24, b"Info", 500),
+        (0..499)
+            .flat_map(|_| mpeg::frame_with_header(crc_stereo, 417))
+            .collect(),
+    ]
+    .concat();
+    let unshifted_tags = read_slice(&tagged_mp3(crc_unshifted), Container::Mp3);
+
+    assert_eq!(unshifted_tags.duration_us, Some(13_061_224));
+
+    // CRC-protected MPEG-1 Layer III mono: Xing shifted to 0x17 (0x15 + 2).
+    let crc_mono = [0xff, 0xfa, 0x90, 0xc0];
+    let crc_mono_audio = [
+        with_xing(mpeg::frame_with_header(crc_mono, 417), 0x17, b"Xing", 400),
+        (0..399)
+            .flat_map(|_| mpeg::frame_with_header(crc_mono, 417))
+            .collect(),
+    ]
+    .concat();
+    let crc_mono_tags = read_slice(&tagged_mp3(crc_mono_audio), Container::Mp3);
+
+    assert_eq!(crc_mono_tags.duration_us, Some(10_448_979));
+
+    // Unprotected MPEG-1 stereo must NOT read bogus Xing markers at 0x15 or 0x26.
+    let mut decoy = mpeg::frame(mpeg::KBPS_128);
+    decoy[0x15..0x19].copy_from_slice(b"Xing");
+    decoy[0x19..0x1d].copy_from_slice(&1_u32.to_be_bytes());
+    decoy[0x1d..0x21].copy_from_slice(&10_u32.to_be_bytes());
+    decoy[0x26..0x2a].copy_from_slice(b"Xing");
+    decoy[0x2a..0x2e].copy_from_slice(&1_u32.to_be_bytes());
+    decoy[0x2e..0x32].copy_from_slice(&10_u32.to_be_bytes());
+    let no_crc_audio = [decoy, mpeg::frames(19, mpeg::KBPS_128)].concat();
+    let no_crc_tags = read_slice(&tagged_mp3(no_crc_audio), Container::Mp3);
+
+    assert_eq!(
+        (no_crc_tags.duration_us, no_crc_tags.bitrate_kbps),
+        (Some(521_250), Some(128))
+    );
+
+    // Fraunhofer VBRI always sits at 0x24.
+    let mut vbri = mpeg::frame(mpeg::KBPS_128);
+    vbri[0x24..0x28].copy_from_slice(b"VBRI");
+    vbri[0x32..0x36].copy_from_slice(&500_u32.to_be_bytes());
+    let vbri_audio = [vbri, mpeg::frames(499, mpeg::KBPS_128)].concat();
+    let vbri_tags = read_slice(&tagged_mp3(vbri_audio), Container::Mp3);
+
+    assert_eq!(vbri_tags.duration_us, Some(13_061_224));
+
+    // MPEG-2 Layer III mono (0x0d), MPEG-2 Layer III stereo (0x15), MPEG-2.5 Layer III mono (0x0d).
+    for (header, offset, frame_len, total_frames, expected_us) in [
+        ([0xff, 0xf3, 0x80, 0xc0], 0x0d, 208, 200_u32, 5_224_489_u64),
+        ([0xff, 0xf3, 0x80, 0x00], 0x15, 208, 200_u32, 5_224_489_u64),
+        ([0xff, 0xe3, 0x40, 0xc0], 0x0d, 208, 100_u32, 5_224_489_u64),
+    ] {
+        let audio = [
+            with_xing(
+                mpeg::frame_with_header(header, frame_len),
+                offset,
+                b"Xing",
+                total_frames,
+            ),
+            (1..total_frames)
+                .flat_map(|_| mpeg::frame_with_header(header, frame_len))
+                .collect(),
+        ]
+        .concat();
+        let tags = read_slice(&tagged_mp3(audio), Container::Mp3);
+
+        assert_eq!(tags.duration_us, Some(expected_us), "{header:02x?}");
+    }
+
+    // Layer I (128 kbps, 44.1 kHz, 136 bytes/frame) ignores Xing and times via CBR.
+    let layer1 = [0xff, 0xff, 0x40, 0x00];
+    let layer1_audio = [
+        with_xing(mpeg::frame_with_header(layer1, 136), 0x24, b"Xing", 5),
+        (0..9)
+            .flat_map(|_| mpeg::frame_with_header(layer1, 136))
+            .collect(),
+    ]
+    .concat();
+    let layer1_tags = read_slice(&tagged_mp3(layer1_audio), Container::Mp3);
+
+    assert_eq!(
+        (layer1_tags.duration_us, layer1_tags.bitrate_kbps),
+        (Some(85_000), Some(128))
+    );
+
+    // Layer II (128 kbps, 44.1 kHz, 417 bytes/frame) ignores VBRI and times via CBR.
+    let layer2 = [0xff, 0xfd, 0x80, 0x00];
+    let mut layer2_first = mpeg::frame_with_header(layer2, 417);
+    layer2_first[0x24..0x28].copy_from_slice(b"VBRI");
+    layer2_first[0x32..0x36].copy_from_slice(&5_u32.to_be_bytes());
+    let layer2_audio = [
+        layer2_first,
+        (0..9)
+            .flat_map(|_| mpeg::frame_with_header(layer2, 417))
+            .collect(),
+    ]
+    .concat();
+    let layer2_tags = read_slice(&tagged_mp3(layer2_audio), Container::Mp3);
+
+    assert_eq!(
+        (layer2_tags.duration_us, layer2_tags.bitrate_kbps),
+        (Some(260_625), Some(128))
+    );
+}
+
+#[test]
+fn should_read_non_overlapping_id3v1_trailer_even_when_id3v2_sets_title_and_artist() {
+    let v2 = id3::tag(
+        3,
+        0,
+        &[
+            id3::text_frame(3, b"TIT2", Encoding::Latin1, "V2 Title"),
+            id3::text_frame(3, b"TPE1", Encoding::Latin1, "V2 Artist"),
+        ],
+        0,
+    );
+    let v1 = id3::v1(&V1 {
+        title: "V1 Title",
+        artist: "V1 Artist",
+        album: "V1 Album",
+        year: "2001",
+        comment: "Trailer note",
+        track: Some(9),
+        genre: 18,
+    });
+    let bytes = [v2, mpeg::frames(20, mpeg::KBPS_128), v1].concat();
+
+    let tags = read_slice(&bytes, Container::Mp3);
+
+    assert_eq!(
+        (
+            tags.title.as_str(),
+            tags.artist.as_str(),
+            tags.album.as_str(),
+            tags.comment.as_str(),
+            tags.genre.as_str(),
+            tags.year,
+            tags.track_number,
+        ),
+        (
+            "V2 Title",
+            "V2 Artist",
+            "V1 Album",
+            "Trailer note",
+            "Techno",
+            Some(2001),
+            Some(9),
+        )
+    );
+    // Exact 20-frame 128 kbps CBR duration excluding the 128-byte ID3v1 trailer.
+    assert_eq!(
+        (tags.duration_us, tags.bitrate_kbps),
+        (Some(521_250), Some(128))
+    );
+
+    // An ID3v2 tag whose last 128 bytes contain `TAG` must not be misread as an overlapping ID3v1 trailer.
+    let fake_v1_inside_v2 = id3::v1(&V1 {
+        title: "Phantom",
+        artist: "Phantom",
+        album: "Phantom Album",
+        year: "1999",
+        comment: "",
+        track: None,
+        genre: 35,
+    });
+    let overlapping = id3::tag(3, 0, &[id3::frame(3, b"PRIV", 0, &fake_v1_inside_v2)], 0);
+    let overlap_tags = read_slice(&overlapping, Container::Mp3);
+
+    assert!(overlap_tags.title.is_empty());
+    assert!(overlap_tags.album.is_empty());
+}
+
+#[test]
+fn should_stop_on_invalid_id3_frame_id_and_pace_large_unsynchronised_frames() {
+    // Stop immediately on invalid frame ID instead of scanning byte by byte.
+    let invalid_body = [
+        id3::text_frame(3, b"TIT2", Encoding::Latin1, "Kept"),
+        vec![0xff; 65_536],
+        id3::text_frame(3, b"TPE1", Encoding::Latin1, "Unreached"),
+    ]
+    .concat();
+    let invalid_tag = id3::tag(3, 0, &[invalid_body], 0);
+    let mut tags = ParsedTags::new();
+    let mut window = SliceWindow::new(&invalid_tag);
+    let mut pace = CountingPacer::new(100);
+
+    let result = poll_now(read_tags(&mut window, &mut pace, Container::Mp3, &mut tags));
+
+    assert_eq!(result, Ok(()));
+    assert_eq!((tags.title.as_str(), tags.artist.as_str()), ("Kept", ""));
+    assert!(
+        pace.steps <= 5,
+        "expected immediate stop on invalid ID, got {} steps",
+        pace.steps
+    );
+
+    // Large tag-wide unsynchronised APIC with FF 00 straddling exact 1,024-byte chunk boundaries.
+    // APIC body prefix before payload is 14 bytes (encoding + "image/jpeg\0" + type + "\0").
+    let mut payload = vec![0x42_u8; 32 * 1024];
+    payload[1_023 - 14] = 0xff;
+    payload[1_024 - 14] = 0xe0;
+    // After the single inserted 0x00 above, original body index 2046 sits at raw index 2047.
+    payload[2_046 - 14] = 0xff;
+    payload[2_047 - 14] = 0x00;
+
+    let frames = [
+        id3::picture_frame(3, 3, Encoding::Latin1, "", &payload),
+        id3::text_frame(3, b"TIT2", Encoding::Latin1, "After Large Unsync"),
+    ]
+    .concat();
+    let unsync = id3::unsynchronise(&frames);
+    // APIC frame header is 10 bytes (no 0xff bytes), so APIC body starts at unsync[10..].
+    assert_eq!(&unsync[10 + 1_023..10 + 1_025], &[0xff, 0x00]);
+    assert_eq!(&unsync[10 + 2_047..10 + 2_049], &[0xff, 0x00]);
+
+    let unsync_tag = id3::tag(3, 0x80, &[unsync], 0);
+    let bytes = mp3_with(unsync_tag);
+
+    let mut slice_tags = ParsedTags::new();
+    let mut slice_window = SliceWindow::new(&bytes);
+    let mut unsync_pace = CountingPacer::new(10_000);
+
+    let result = poll_now(read_tags(
+        &mut slice_window,
+        &mut unsync_pace,
+        Container::Mp3,
+        &mut slice_tags,
+    ));
+
+    assert_eq!(result, Ok(()));
+    assert_eq!(slice_tags.title.as_str(), "After Large Unsync");
+    assert!(
+        unsync_pace.steps >= 30,
+        "expected cooperative pacing across large unsync frame, got {} steps",
+        unsync_pace.steps
+    );
+
+    let (budget_tags, budget_result) = read_with_budget(Container::Mp3, bytes, u16::MAX);
+
+    assert_eq!(budget_result, Ok(()));
+    assert_eq!(budget_tags, slice_tags);
+}
+
+#[test]
+fn should_distinguish_truncated_utf8_from_latin1_and_validate_wav_data_and_extensible_fmt() {
+    // Truncated multi-byte UTF-8 (> 516 bytes, split mid-'é' at byte 516) stays UTF-8.
+    let long_utf8 = format!("a{}", "é".repeat(260));
+    assert_eq!(long_utf8.len(), 521);
+    let expected_utf8 = format!("a{}", "é".repeat(127));
+    let wav_utf8 = wav::file(&[wav::list(b"INFO", &[(b"INAM", long_utf8.as_bytes())])]);
+
+    assert_eq!(
+        read_slice(&wav_utf8, Container::Wav).title.as_str(),
+        expected_utf8
+    );
+
+    // Exact 516-byte Latin-1 ending with 0xC3 (error_len == None) must fall back to Latin-1,
+    // whereas a 517-byte UTF-8 field ending with 'é' ([0xC3, 0xA9]) drops the cut trailing char.
+    let mut exact_latin1 = vec![0x01_u8; 261];
+    exact_latin1.extend(core::iter::repeat_n(b'x', 254));
+    exact_latin1.push(0xc3);
+    assert_eq!(exact_latin1.len(), 516);
+
+    let mut cut_utf8 = exact_latin1.clone();
+    cut_utf8.push(0xa9);
+    assert_eq!(cut_utf8.len(), 517);
+
+    let expected_latin1 = format!("{}Ã", "x".repeat(254));
+    let expected_cut_utf8 = "x".repeat(254);
+
+    let wav_exact_latin1 = wav::file(&[wav::list(b"INFO", &[(b"INAM", &exact_latin1)])]);
+    let wav_cut_utf8 = wav::file(&[wav::list(b"INFO", &[(b"INAM", &cut_utf8)])]);
+
+    assert_eq!(
+        read_slice(&wav_exact_latin1, Container::Wav).title.as_str(),
+        expected_latin1
+    );
+    assert_eq!(
+        read_slice(&wav_cut_utf8, Container::Wav).title.as_str(),
+        expected_cut_utf8
+    );
+
+    // > 516-byte field with an early NUL-terminated Latin-1 string ending in 0xC3 stays Latin-1.
+    let mut nul_latin1 = b"Caf\xc3\0".to_vec();
+    nul_latin1.resize(600, b'z');
+    let wav_nul_latin1 = wav::file(&[wav::list(b"INFO", &[(b"INAM", &nul_latin1)])]);
+
+    assert_eq!(
+        read_slice(&wav_nul_latin1, Container::Wav).title.as_str(),
+        "CafÃ"
+    );
+
+    // Zero-length `data` before `LIST/INFO` is skipped without stopping tag scanning.
+    let zero_data = wav::file(&[
+        wav::format(2, 44_100, 16),
+        wav::chunk(b"data", &[]),
+        wav::list(b"INFO", &[(b"INAM", b"After Empty Data\0")]),
+    ]);
+    let zero_tags = read_slice(&zero_data, Container::Wav);
+
+    assert_eq!(
+        (
+            zero_tags.title.as_str(),
+            zero_tags.duration_us,
+            zero_tags.bitrate_kbps,
+        ),
+        ("After Empty Data", None, None)
+    );
+
+    // Valid WAVE_FORMAT_EXTENSIBLE (PCM and IEEE_FLOAT) succeeds.
+    for subformat in [wav::SUBFORMAT_PCM, wav::SUBFORMAT_IEEE_FLOAT] {
+        let valid_ext = wav::file(&[
+            wav::extensible_format(2, 44_100, 32, 22, &subformat),
+            wav::chunk(b"data", &vec![0; 352_800]),
+        ]);
+        let ext_tags = read_slice(&valid_ext, Container::Wav);
+
+        assert_eq!(
+            (ext_tags.duration_us, ext_tags.bitrate_kbps),
+            (Some(1_000_000), Some(2_822))
+        );
+    }
+
+    // Truncated 26-byte extensible fmt, cbSize < 22, and unknown GUID are all rejected.
+    let mut truncated_body = vec![0_u8; 26];
+    truncated_body[0..2].copy_from_slice(&0xfffe_u16.to_le_bytes());
+    truncated_body[2..4].copy_from_slice(&2_u16.to_le_bytes());
+    truncated_body[4..8].copy_from_slice(&44_100_u32.to_le_bytes());
+    truncated_body[8..12].copy_from_slice(&176_400_u32.to_le_bytes());
+    truncated_body[12..14].copy_from_slice(&4_u16.to_le_bytes());
+    truncated_body[14..16].copy_from_slice(&16_u16.to_le_bytes());
+    truncated_body[16..18].copy_from_slice(&22_u16.to_le_bytes());
+    truncated_body[24..26].copy_from_slice(&1_u16.to_le_bytes());
+
+    let mut bad_guid = wav::SUBFORMAT_PCM;
+    bad_guid[15] ^= 0xff;
+
+    for bad_fmt in [
+        wav::chunk(b"fmt ", &truncated_body),
+        wav::extensible_format(2, 44_100, 16, 20, &wav::SUBFORMAT_PCM),
+        wav::extensible_format(2, 44_100, 16, 22, &bad_guid),
+    ] {
+        let file = wav::file(&[bad_fmt, wav::chunk(b"data", &[0; 4_000])]);
+        let tags = read_slice(&file, Container::Wav);
+
+        assert_eq!((tags.duration_us, tags.bitrate_kbps), (None, None));
+    }
+}
+
+#[test]
+fn should_validate_aifc_comm_length_channels_sample_size_and_flac_streaminfo_length() {
+    // AIFC requires the 4 compression-type bytes (chunk_len >= 22).
+    let short_aifc = aiff::file(
+        b"AIFC",
+        &[
+            aiff::common(2, 44_100, 16, 44_100, None),
+            aiff::sound(44_100 * 4),
+        ],
+    );
+
+    assert_eq!(
+        (
+            read_slice(&short_aifc, Container::Aiff).duration_us,
+            read_slice(&short_aifc, Container::Aiff).bitrate_kbps,
+        ),
+        (None, None)
+    );
+
+    // Zero channels or zero uncompressed sample_size rejected.
+    for (form, channels, bits, compression) in [
+        (b"AIFF", 0, 16, None),
+        (b"AIFF", 2, 0, None),
+        (b"AIFC", 0, 16, Some(b"ima4")),
+    ] {
+        let file = aiff::file(
+            form,
+            &[
+                aiff::common(channels, 44_100, bits, 44_100, compression),
+                aiff::sound(16_000),
+            ],
+        );
+        let tags = read_slice(&file, Container::Aiff);
+
+        assert_eq!((tags.duration_us, tags.bitrate_kbps), (None, None));
+    }
+
+    // Compressed AIFC with valid channels and sample_size == 0 still computes duration and bitrate.
+    let compressed_aifc = aiff::file(
+        b"AIFC",
+        &[
+            aiff::common(2, 44_100, 0, 44_100, Some(b"ima4")),
+            aiff::sound(44_100),
+        ],
+    );
+    let comp_tags = read_slice(&compressed_aifc, Container::Aiff);
+
+    assert_eq!(
+        (comp_tags.duration_us, comp_tags.bitrate_kbps),
+        (Some(1_000_000), Some(352))
+    );
+
+    // FLAC STREAMINFO must be exactly 34 bytes (neither 18 nor 40).
+    let short_info = flac::streaminfo(44_100, 44_100)[..18].to_vec();
+    let mut long_info = flac::streaminfo(44_100, 44_100);
+    long_info.resize(40, 0);
+
+    for bad_info in [short_info, long_info] {
+        let file = flac::stream(
+            &[],
+            &[
+                (0, bad_info),
+                (4, flac::comments("v", &["TITLE=Still Read"])),
+            ],
+            1_000,
+        );
+        let tags = read_slice(&file, Container::Flac);
+
+        assert_eq!(
+            (tags.title.as_str(), tags.duration_us, tags.bitrate_kbps),
+            ("Still Read", None, None)
+        );
+    }
+}
+
+#[test]
+fn should_validate_itunes_v2_4_uppercase_payload_extended_headers_and_bomless_utf16() {
+    // iTunes plain v2.4 size (300) with uppercase `AAAA...` payload that looks like a frame ID at +172.
+    let text = "A".repeat(299);
+    let mut title = b"TIT2".to_vec();
+    title.extend_from_slice(&300_u32.to_be_bytes());
+    title.extend_from_slice(&[0, 0, 0]);
+    title.extend_from_slice(text.as_bytes());
+
+    let tag = id3::tag(
+        4,
+        0,
+        &[
+            title,
+            id3::text_frame(4, b"TPE1", Encoding::Latin1, "After Uppercase"),
+        ],
+        0,
+    );
+    let tags = read_slice(&mp3_with(tag), Container::Mp3);
+
+    assert_eq!(tags.title.as_str(), &text[..MAX_TAG_TEXT_BYTES]);
+    assert_eq!(tags.artist.as_str(), "After Uppercase");
+
+    // Reject v2.3 extended header < 6 bytes, v2.4 extended header < 6 bytes, and non-syncsafe v2.4 size.
+    for (version, ext_header) in [
+        (3_u8, vec![0, 0, 0, 4, 0, 0, 0, 0]),
+        (4_u8, vec![0, 0, 0, 4]),
+        (4_u8, vec![0, 0, 0, 0x86, 1, 0]),
+    ] {
+        let body = [
+            ext_header,
+            id3::text_frame(version, b"TIT2", Encoding::Latin1, "Bad Ext"),
+        ]
+        .concat();
+        let bad_tag = id3::tag(version, 0x40, &[body], 0);
+        let bad_tags = read_slice(&mp3_with(bad_tag), Container::Mp3);
+
+        assert!(bad_tags.title.is_empty(), "v2.{version}");
+    }
+
+    // BOM-less UTF-16LE starting with U+00FF / U+00FE must not be stripped as a split BOM.
+    let bomless_ff = id3::frame(3, b"TIT2", 0, &[1, 0xff, 0x00, 0xfe, 0x00]);
+    let bomless_fe = id3::frame(3, b"TPE1", 0, &[1, 0xfe, 0x00, 0xff, 0x00]);
+    let bomless_tag = id3::tag(3, 0, &[bomless_ff, bomless_fe], 0);
+    let bomless_tags = read_slice(&mp3_with(bomless_tag), Container::Mp3);
+
+    assert_eq!(
+        (bomless_tags.title.as_str(), bomless_tags.artist.as_str()),
+        ("ÿþ", "þÿ")
+    );
+}
+
+#[test]
+fn should_handle_mp4_zero_us_mdhd_sibling_mdia_isolation_and_unknown_header_versions() {
+    // Unusable 0-us mdhd (1 tick at 1 GHz) falls back to mvhd.
+    let zero_us_mdhd = [
+        mp4::file_type(),
+        mp4::container(
+            b"moov",
+            &[
+                mp4::media_header(b"mvhd", 0, 1_000, 5_000),
+                mp4::sound_track(1_000_000_000, 1),
+            ],
+        ),
+    ]
+    .concat();
+
+    assert_eq!(
+        read_slice(&zero_us_mdhd, Container::Mp4).duration_us,
+        Some(5_000_000)
+    );
+
+    // Overflowing v1 mdhd also falls back to mvhd.
+    let overflow_mdhd = [
+        mp4::file_type(),
+        mp4::container(
+            b"moov",
+            &[
+                mp4::media_header(b"mvhd", 0, 1_000, 5_000),
+                mp4::container(
+                    b"trak",
+                    &[mp4::container(
+                        b"mdia",
+                        &[
+                            mp4::media_header(b"mdhd", 1, 1, u64::MAX - 1),
+                            mp4::handler(b"soun"),
+                        ],
+                    )],
+                ),
+            ],
+        ),
+    ]
+    .concat();
+
+    assert_eq!(
+        read_slice(&overflow_mdhd, Container::Mp4).duration_us,
+        Some(5_000_000)
+    );
+
+    // Sibling mdia isolation: video mdia timing must not leak into a sibling audio mdia without mdhd.
+    let sibling_mdia = [
+        mp4::file_type(),
+        mp4::container(
+            b"moov",
+            &[
+                mp4::media_header(b"mvhd", 0, 1_000, 5_000),
+                mp4::container(
+                    b"trak",
+                    &[
+                        mp4::container(
+                            b"mdia",
+                            &[
+                                mp4::media_header(b"mdhd", 0, 1_000, 10_000),
+                                mp4::handler(b"vide"),
+                            ],
+                        ),
+                        mp4::container(b"mdia", &[mp4::handler(b"soun")]),
+                    ],
+                ),
+            ],
+        ),
+    ]
+    .concat();
+
+    assert_eq!(
+        read_slice(&sibling_mdia, Container::Mp4).duration_us,
+        Some(5_000_000)
+    );
+
+    // Unknown mvhd / mdhd version >= 2 is rejected.
+    let bad_mvhd_version = [
+        mp4::file_type(),
+        mp4::container(b"moov", &[mp4::media_header(b"mvhd", 2, 1_000, 5_000)]),
+    ]
+    .concat();
+
+    assert_eq!(
+        read_slice(&bad_mvhd_version, Container::Mp4).duration_us,
+        None
+    );
+
+    let bad_mdhd_version = [
+        mp4::file_type(),
+        mp4::container(
+            b"moov",
+            &[
+                mp4::media_header(b"mvhd", 0, 1_000, 5_000),
+                mp4::container(
+                    b"trak",
+                    &[mp4::container(
+                        b"mdia",
+                        &[
+                            mp4::media_header(b"mdhd", 2, 1_000, 10_000),
+                            mp4::handler(b"soun"),
+                        ],
+                    )],
+                ),
+            ],
+        ),
+    ]
+    .concat();
+
+    assert_eq!(
+        read_slice(&bad_mdhd_version, Container::Mp4).duration_us,
+        Some(5_000_000)
+    );
+}
+
+#[test]
+fn should_preserve_prepopulated_fields_and_stream_properties_in_read_tags() {
+    let secondary_pic = FoundPicture {
+        artwork: EmbeddedArtwork {
+            offset: 12,
+            len: 34,
+            format: ImageFormat::Png,
+        },
+        front_cover: false,
+    };
+    let front_pic = FoundPicture {
+        artwork: EmbeddedArtwork {
+            offset: 56,
+            len: 78,
+            format: ImageFormat::Jpeg,
+        },
+        front_cover: true,
+    };
+
+    for (container, valid_file) in [
+        (Container::Mp3, deep_mp3()),
+        (Container::Flac, bright_flac()),
+        (Container::Wav, loop_wav()),
+        (Container::Aiff, pad_aiff()),
+        (Container::Mp4, lead_m4a()),
+    ] {
+        // Pre-populated stream properties and front cover survive valid AND empty reads.
+        let mut tags = read_slice(&deep_mp3(), Container::Mp3);
+        tags.artist.clear();
+        tags.duration_us = Some(9_999_999);
+        tags.bitrate_kbps = Some(320);
+        tags.picture = Some(front_pic);
+
+        let mut window = SliceWindow::new(&valid_file);
+        let mut pace = Unpaced;
+        assert_eq!(
+            poll_now(read_tags(&mut window, &mut pace, container, &mut tags)),
+            Ok(())
+        );
+
+        assert_eq!(tags.title.as_str(), "Deep Groove");
+        assert!(!tags.artist.is_empty(), "{container:?} filled empty artist");
+        assert_eq!(tags.duration_us, Some(9_999_999), "{container:?}");
+        assert_eq!(tags.bitrate_kbps, Some(320), "{container:?}");
+        assert_eq!(tags.picture, Some(front_pic), "{container:?}");
+
+        let mut empty_window = SliceWindow::new(b"");
+        assert_eq!(
+            poll_now(read_tags(
+                &mut empty_window,
+                &mut pace,
+                container,
+                &mut tags
+            )),
+            Ok(())
+        );
+        assert_eq!(tags.duration_us, Some(9_999_999), "{container:?} empty");
+        assert_eq!(tags.bitrate_kbps, Some(320), "{container:?} empty");
+
+        // A non-front picture is still upgraded when a container supplies a front cover.
+        if matches!(container, Container::Mp3 | Container::Flac | Container::Mp4) {
+            let mut upgrade_tags = ParsedTags::new();
+            upgrade_tags.picture = Some(secondary_pic);
+
+            let mut upgrade_window = SliceWindow::new(&valid_file);
+            assert_eq!(
+                poll_now(read_tags(
+                    &mut upgrade_window,
+                    &mut pace,
+                    container,
+                    &mut upgrade_tags,
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                upgrade_tags.picture.map(|picture| picture.front_cover),
+                Some(true),
+                "{container:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn should_keep_first_valid_header_when_duplicate_headers_appear_in_either_order() {
+    // WAV duplicate `fmt `: [valid, invalid], [invalid, valid], [valid1, valid2].
+    let wav_valid = wav::format(2, 44_100, 16);
+    let wav_valid_2 = wav::format(1, 8_000, 8);
+    let wav_invalid = wav::chunk(b"fmt ", &[0; 8]);
+    let wav_data = wav::chunk(b"data", &vec![0; 176_400]);
+
+    for chunks in [
+        vec![wav_valid.clone(), wav_invalid.clone(), wav_data.clone()],
+        vec![wav_invalid, wav_valid.clone(), wav_data.clone()],
+        vec![wav_valid, wav_valid_2, wav_data],
+    ] {
+        let tags = read_slice(&wav::file(&chunks), Container::Wav);
+
+        assert_eq!(
+            (tags.duration_us, tags.bitrate_kbps),
+            (Some(1_000_000), Some(1_411))
+        );
+    }
+
+    // AIFF duplicate `COMM`: [valid, invalid], [invalid, valid], [valid1, valid2].
+    let aiff_valid = aiff::common(2, 44_100, 16, 44_100, None);
+    let aiff_valid_2 = aiff::common(1, 8_000, 8, 8_000, None);
+    let aiff_invalid = aiff::common(0, 44_100, 16, 44_100, None);
+    let aiff_ssnd = aiff::sound(44_100 * 4);
+
+    for chunks in [
+        vec![aiff_valid.clone(), aiff_invalid.clone(), aiff_ssnd.clone()],
+        vec![aiff_invalid, aiff_valid.clone(), aiff_ssnd.clone()],
+        vec![aiff_valid, aiff_valid_2, aiff_ssnd],
+    ] {
+        let tags = read_slice(&aiff::file(b"AIFF", &chunks), Container::Aiff);
+
+        assert_eq!(
+            (tags.duration_us, tags.bitrate_kbps),
+            (Some(1_000_000), Some(1_411))
+        );
+    }
+
+    // FLAC duplicate `STREAMINFO`: [valid, invalid], [invalid, valid], [valid1, valid2].
+    let flac_valid = flac::streaminfo(44_100, 44_100);
+    let flac_valid_2 = flac::streaminfo(48_000, 96_000);
+    let flac_invalid = flac::streaminfo(44_100, 44_100)[..18].to_vec();
+
+    for blocks in [
+        vec![(0, flac_valid.clone()), (0, flac_invalid.clone())],
+        vec![(0, flac_invalid), (0, flac_valid.clone())],
+        vec![(0, flac_valid), (0, flac_valid_2)],
+    ] {
+        let tags = read_slice(&flac::stream(&[], &blocks, 1_000), Container::Flac);
+
+        assert_eq!(tags.duration_us, Some(1_000_000));
+    }
+
+    // MP4 duplicate `mvhd` and `mdhd` in both orders.
+    let mvhd_valid = mp4::media_header(b"mvhd", 0, 1_000, 5_000);
+    let mvhd_valid_2 = mp4::media_header(b"mvhd", 0, 1_000, 9_000);
+    let mvhd_invalid = mp4::media_header(b"mvhd", 2, 1_000, 9_000);
+
+    for children in [
+        vec![mvhd_valid.clone(), mvhd_invalid.clone()],
+        vec![mvhd_invalid, mvhd_valid.clone()],
+        vec![mvhd_valid, mvhd_valid_2],
+    ] {
+        let file = [mp4::file_type(), mp4::container(b"moov", &children)].concat();
+
+        assert_eq!(
+            read_slice(&file, Container::Mp4).duration_us,
+            Some(5_000_000)
+        );
+    }
+
+    let mdhd_valid = mp4::media_header(b"mdhd", 0, 1_000, 3_000);
+    let mdhd_valid_2 = mp4::media_header(b"mdhd", 0, 1_000, 7_000);
+    let mdhd_invalid = mp4::media_header(b"mdhd", 0, 1_000_000_000, 1);
+
+    for children in [
+        vec![
+            mdhd_valid.clone(),
+            mdhd_invalid.clone(),
+            mp4::handler(b"soun"),
+        ],
+        vec![mdhd_invalid, mdhd_valid.clone(), mp4::handler(b"soun")],
+        vec![mdhd_valid, mdhd_valid_2, mp4::handler(b"soun")],
+    ] {
+        let file = [
+            mp4::file_type(),
+            mp4::container(
+                b"moov",
+                &[mp4::container(
+                    b"trak",
+                    &[mp4::container(b"mdia", &children)],
+                )],
+            ),
+        ]
+        .concat();
+
+        assert_eq!(
+            read_slice(&file, Container::Mp4).duration_us,
+            Some(3_000_000)
+        );
+    }
 }

@@ -2,7 +2,6 @@
 // Copyright 2026 Thomas Geraghty
 
 //! FLAC: optional leading ID3v2 tag, `STREAMINFO`, `VORBIS_COMMENT`, and `PICTURE` metadata blocks.
-#![deny(unsafe_code)]
 
 use crate::{
     Pacer, ParsedTags, TagField, TagText, Window, be_u32, duration_of, id3, kilobits_per_second,
@@ -10,14 +9,15 @@ use crate::{
 };
 
 const BLOCK_HEADER_LEN: u32 = 4;
+const STREAMINFO_LEN: u32 = 34;
 const STREAMINFO_READ_LEN: usize = 18;
 const MAX_KEY_LEN: usize = 12;
 
-pub(crate) async fn read<W: Window>(
-    window: &mut W,
+pub(crate) async fn read<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     let file_len = window.file_len();
     let start = id3::read_v2(window, pace, 0, file_len, tags)
         .await?
@@ -29,6 +29,7 @@ pub(crate) async fn read<W: Window>(
 
     let mut position = start + 4;
     let mut stream = None;
+
     let audio_start = loop {
         pace.step().await;
 
@@ -49,7 +50,7 @@ pub(crate) async fn read<W: Window>(
         let end = body + len;
 
         match kind {
-            0 => stream = stream.or(read_streaminfo(window, body, end).await?),
+            0 if stream.is_none() => stream = read_streaminfo(window, body, end).await?,
             4 => read_comments(window, pace, body, end, tags).await?,
             6 => read_picture(window, body, end, tags).await?,
             _ => {}
@@ -63,24 +64,25 @@ pub(crate) async fn read<W: Window>(
     };
 
     if let Some((sample_rate, total_samples)) = stream {
-        tags.duration_us = duration_of(total_samples, sample_rate);
-        tags.bitrate_kbps =
-            audio_start
-                .zip(tags.duration_us)
-                .and_then(|(audio_start, duration)| {
-                    kilobits_per_second(file_len - audio_start, duration)
-                });
+        let duration_us = duration_of(total_samples, sample_rate);
+        let bitrate_kbps = audio_start
+            .zip(duration_us)
+            .and_then(|(audio_start, duration)| {
+                kilobits_per_second(file_len - audio_start, duration)
+            });
+
+        tags.offer_stream(duration_us, bitrate_kbps);
     }
 
     Ok(())
 }
 
-async fn read_streaminfo<W: Window>(
-    window: &mut W,
+async fn read_streaminfo<Source: Window>(
+    window: &mut Source,
     body: u32,
     end: u32,
-) -> Result<Option<(u32, u64)>, W::Error> {
-    if (end - body) < STREAMINFO_READ_LEN as u32 {
+) -> Result<Option<(u32, u64)>, Source::Error> {
+    if end - body != STREAMINFO_LEN {
         return Ok(None);
     }
 
@@ -93,14 +95,14 @@ async fn read_streaminfo<W: Window>(
     Ok((sample_rate > 0).then_some((sample_rate, total_samples)))
 }
 
-async fn read_comments<W: Window>(
-    window: &mut W,
+async fn read_comments<Source: Window>(
+    window: &mut Source,
     pace: &mut impl Pacer,
     body: u32,
     end: u32,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
-    let Some(vendor_end) = le_prefixed_end(window, body, end).await? else {
+) -> Result<(), Source::Error> {
+    let Some(vendor_end) = prefixed_end(window, body, end, le_u32).await? else {
         return Ok(());
     };
 
@@ -115,9 +117,10 @@ async fn read_comments<W: Window>(
     for _ in 0..count {
         pace.step().await;
 
-        let Some(comment_end) = le_prefixed_end(window, position, end).await? else {
+        let Some(comment_end) = prefixed_end(window, position, end, le_u32).await? else {
             return Ok(());
         };
+
         let comment_start = position + 4;
         let comment = text_source(window, comment_start, comment_end - comment_start).await?;
 
@@ -135,23 +138,6 @@ async fn read_comments<W: Window>(
     }
 
     Ok(())
-}
-
-async fn le_prefixed_end<W: Window>(
-    window: &mut W,
-    position: u32,
-    end: u32,
-) -> Result<Option<u32>, W::Error> {
-    debug_assert!(position <= end);
-
-    if end - position < 4 {
-        return Ok(None);
-    }
-
-    let len = le_u32(window.bytes(position, 4).await?);
-    let body = position + 4;
-
-    Ok((len <= end - body).then(|| body + len))
 }
 
 fn comment_field(key: &[u8]) -> Option<TagField> {
@@ -177,12 +163,12 @@ fn comment_field(key: &[u8]) -> Option<TagField> {
         .map(|(_, field)| *field)
 }
 
-async fn read_picture<W: Window>(
-    window: &mut W,
+async fn read_picture<Source: Window>(
+    window: &mut Source,
     body: u32,
     end: u32,
     tags: &mut ParsedTags,
-) -> Result<(), W::Error> {
+) -> Result<(), Source::Error> {
     debug_assert!(body <= end);
 
     if end - body < 8 {
@@ -198,7 +184,8 @@ async fn read_picture<W: Window>(
         return Ok(());
     }
 
-    let Some(description_end) = be_prefixed_end(window, mime_start + mime_len, end).await? else {
+    let Some(description_end) = prefixed_end(window, mime_start + mime_len, end, be_u32).await?
+    else {
         return Ok(());
     };
 
@@ -208,9 +195,10 @@ async fn read_picture<W: Window>(
     }
 
     let length_at = description_end + 16;
-    let Some(image_end) = be_prefixed_end(window, length_at, end).await? else {
+    let Some(image_end) = prefixed_end(window, length_at, end, be_u32).await? else {
         return Ok(());
     };
+
     let image_start = length_at + 4;
 
     if let Some(picture) = sniff_picture(
@@ -227,18 +215,19 @@ async fn read_picture<W: Window>(
     Ok(())
 }
 
-async fn be_prefixed_end<W: Window>(
-    window: &mut W,
+async fn prefixed_end<Source: Window>(
+    window: &mut Source,
     position: u32,
     end: u32,
-) -> Result<Option<u32>, W::Error> {
+    read_len: fn(&[u8]) -> u32,
+) -> Result<Option<u32>, Source::Error> {
     debug_assert!(position <= end);
 
     if end - position < 4 {
         return Ok(None);
     }
 
-    let len = be_u32(window.bytes(position, 4).await?);
+    let len = read_len(window.bytes(position, 4).await?);
     let body = position + 4;
 
     Ok((len <= end - body).then(|| body + len))
